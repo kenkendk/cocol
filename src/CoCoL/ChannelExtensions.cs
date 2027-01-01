@@ -160,26 +160,54 @@ namespace CoCoL
 
 		#region Avoid compile warnings when using the write method in fire-n-forget mode
 		/// <summary>
-		/// Write to the channel in a blocking manner
+		/// Marks a failure of the task as observed, so a discarded task
+		/// does not raise <see cref="TaskScheduler.UnobservedTaskException"/> when it is finalized
 		/// </summary>
-		/// <param name="value">The value to write into the channel</param>
-		/// <param name="self">The channel to read from</param>
-		/// <typeparam name="T">The channel data type parameter.</typeparam>
-		public static void WriteNoWait<T>(this IWriteChannel<T> self, T value)
+		/// <param name="task">The task that is being discarded.</param>
+		private static void IgnoreFailure(Task task)
 		{
-			self.WriteAsync(value, Timeout.Infinite).FireAndForget();
+			if (task.IsCompleted)
+			{
+				// Reading the exception marks it as observed
+				_ = task.Exception;
+				return;
+			}
+
+			task.ContinueWith(
+				t => { _ = t.Exception; },
+				CancellationToken.None,
+				TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+				TaskScheduler.Default
+			);
 		}
 
 		/// <summary>
-		/// Write to the channel in a blocking manner
+		/// Write to the channel without waiting for the write to complete.
+		/// The outcome of the write is discarded, so if the write fails,
+		/// for instance because the channel is retired or the write times out,
+		/// the value is dropped and no exception is reported.
 		/// </summary>
 		/// <param name="value">The value to write into the channel</param>
-		/// <param name="self">The channel to read from</param>
+		/// <param name="self">The channel to write to</param>
+		/// <typeparam name="T">The channel data type parameter.</typeparam>
+		public static void WriteNoWait<T>(this IWriteChannel<T> self, T value)
+		{
+			IgnoreFailure(self.WriteAsync(value, Timeout.Infinite));
+		}
+
+		/// <summary>
+		/// Write to the channel without waiting for the write to complete.
+		/// The outcome of the write is discarded, so if the write fails,
+		/// for instance because the channel is retired or the write times out,
+		/// the value is dropped and no exception is reported.
+		/// </summary>
+		/// <param name="value">The value to write into the channel</param>
+		/// <param name="self">The channel to write to</param>
 		/// <param name="timeout">The maximum time to wait for an available slot</param>
 		/// <typeparam name="T">The channel data type parameter.</typeparam>
 		public static void WriteNoWait<T>(this IWriteChannel<T> self, T value, TimeSpan timeout)
 		{
-			self.WriteAsync(value, timeout).FireAndForget();
+			IgnoreFailure(self.WriteAsync(value, timeout));
 		}
 		#endregion
 

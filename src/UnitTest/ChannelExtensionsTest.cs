@@ -35,6 +35,60 @@ namespace UnitTest
         }
 
         [TestMethod]
+        [DataRow(true, false)]
+        [DataRow(false, false)]
+        [DataRow(false, true)]
+        public async Task TestWriteNoWait_failureIsObserved(bool retireBeforeWriting, bool use_timeout)
+        {
+            await WriteNoWaitToFailingChannel(retireBeforeWriting, use_timeout);
+
+            // The write tasks are discarded, so give the finalizers a chance to report them
+            for (var i = 0; i < 5; i++)
+            {
+                await Task.Delay(20);
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+            }
+
+            Assert.IsFalse(anyUnobservedExceptions, "WriteNoWait left a failed write unobserved");
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        private static async Task WriteNoWaitToFailingChannel(bool retireBeforeWriting, bool use_timeout)
+        {
+            // No reader, so the writes are either pending when the channel retires,
+            // time out, or are attempted after the channel is retired
+            var channel = ChannelManager.CreateChannel<int>();
+            if (retireBeforeWriting)
+                await channel.RetireAsync(true);
+
+            if (use_timeout)
+            {
+                channel.WriteNoWait(1, TimeSpan.FromMilliseconds(10));
+                await Task.Delay(200);
+            }
+            else
+            {
+                channel.WriteNoWait(1);
+                channel.WriteNoWait(2);
+            }
+
+            if (!retireBeforeWriting)
+                await channel.RetireAsync(true);
+        }
+
+        [TestMethod]
+        public async Task TestWriteNoWait_deliversToLateReader()
+        {
+            var channel = ChannelManager.CreateChannel<int>();
+            channel.WriteNoWait(1);
+            channel.WriteNoWait(2, TimeSpan.FromSeconds(10));
+
+            Assert.AreEqual(1, await channel.ReadAsync());
+            Assert.AreEqual(2, await channel.ReadAsync());
+        }
+
+        [TestMethod]
         public void TestWaitForTaskOrThrow_propagatesStackTrace()
         {
             Task t = Task.Factory.StartNew(() => ThrowingMethod());
