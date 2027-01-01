@@ -65,9 +65,14 @@ namespace CoCoL
             m_channel = channel ?? throw new ArgumentNullException(nameof(channel));
             m_maxreads = maxreads;
             m_maxwrites = maxwrites;
-            m_last_read_update = DateTime.Now.Ticks;
-            m_last_write_update = DateTime.Now.Ticks;
+            m_last_read_update = Environment.TickCount64;
+            m_last_write_update = Environment.TickCount64;
         }
+
+        /// <summary>
+        /// The length of the period the limits apply to, in milliseconds
+        /// </summary>
+        private const long PERIOD_MS = 1000;
 
         /// <summary>
         /// Registers a desire to read from the channel
@@ -85,30 +90,32 @@ namespace CoCoL
         {
             if (m_maxreads > 0)
             {
-                using (await m_readlock.LockAsync())
+                using (await m_readlock.LockAsync().ConfigureAwait(false))
                 {
-                    m_reads++;
-
-                    if (m_last_read_update > TimeSpan.TicksPerSecond)
+                    // Start a new period if the previous one has passed
+                    var now = Environment.TickCount64;
+                    if (now - m_last_read_update >= PERIOD_MS)
                     {
                         m_reads = 0;
-                        m_last_read_update = DateTime.Now.Ticks;
+                        m_last_read_update = now;
                     }
+
+                    m_reads++;
 
                     // Check if there are too many in this period
                     if (m_reads > m_maxreads)
                     {
-                        // Prevent others from entering
-                        await Task.Delay(new TimeSpan(Math.Max(0, TimeSpan.TicksPerSecond - (DateTime.Now.Ticks - m_last_read_update)))).ConfigureAwait(false);
+                        // Prevent others from entering until the period is over
+                        await Task.Delay(TimeSpan.FromMilliseconds(Math.Max(0, PERIOD_MS - (now - m_last_read_update)))).ConfigureAwait(false);
 
-                        // Clear our attempt
+                        // This request is the first in the new period
                         m_reads = 1;
-                        m_last_read_update = DateTime.Now.Ticks;
+                        m_last_read_update = Environment.TickCount64;
                     }
                 }
             }
 
-            return await m_channel.ReadAsync(offer);
+            return await m_channel.ReadAsync(offer).ConfigureAwait(false);
         }
 
         /// <summary>
@@ -129,30 +136,32 @@ namespace CoCoL
         {
             if (m_maxwrites > 0)
             {
-                using (await m_writelock.LockAsync())
+                using (await m_writelock.LockAsync().ConfigureAwait(false))
                 {
-                    m_writes++;
-
-                    if (m_last_write_update > TimeSpan.TicksPerSecond)
+                    // Start a new period if the previous one has passed
+                    var now = Environment.TickCount64;
+                    if (now - m_last_write_update >= PERIOD_MS)
                     {
                         m_writes = 0;
-                        m_last_write_update = DateTime.Now.Ticks;
+                        m_last_write_update = now;
                     }
+
+                    m_writes++;
 
                     // Check if there are too many in this period
                     if (m_writes > m_maxwrites)
                     {
-                        // Prevent others from entering
-                        await Task.Delay(new TimeSpan(Math.Max(0, TimeSpan.TicksPerSecond - (DateTime.Now.Ticks - m_last_write_update)))).ConfigureAwait(false);
+                        // Prevent others from entering until the period is over
+                        await Task.Delay(TimeSpan.FromMilliseconds(Math.Max(0, PERIOD_MS - (now - m_last_write_update)))).ConfigureAwait(false);
 
-                        // Clear our attempt
+                        // This request is the first in the new period
                         m_writes = 1;
-                        m_last_write_update = DateTime.Now.Ticks;
+                        m_last_write_update = Environment.TickCount64;
                     }
                 }
             }
 
-            await m_channel.WriteAsync(value, offer);
+            await m_channel.WriteAsync(value, offer).ConfigureAwait(false);
         }
 
         /// <summary>

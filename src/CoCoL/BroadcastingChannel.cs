@@ -52,97 +52,107 @@ namespace CoCoL
 			while (m_writerQueue != null && m_readerQueue != null && m_writerQueue.Count > 0 && m_joinedReaderCount >= Math.Max(m_minimumReaders, m_initialBarrierSize))
 			{
 				var requiredreaders = m_joinedReaderCount;
-				var acceptedreaders = 0;
 
-				var haswriter = false;
-				var acceptedwriter = Offer(m_writerQueue[0]);
+				// If there are not enough readers waiting, there is no reason to start the two-phase sequence
+				if (m_readerQueue.Count < requiredreaders)
+					break;
 
-				while (acceptedreaders < requiredreaders || !haswriter)
+				// Start with the writer, a declined offer removes the writer from the queue
+				var wr = m_writerQueue[0];
+				if (!await Offer(wr).ConfigureAwait(false))
 				{
-					// If we cannot satisfy the constraint, bail
-					if (m_readerQueue.Count < (requiredreaders - acceptedreaders) || m_writerQueue.Count == 0)
+					processed |= wr.Source != null && caller == wr.Source.Task;
+					continue;
+				}
+
+				// Collect the readers, the accepted readers are kept at the front of the queue
+				var acceptedreaders = 0;
+				while (acceptedreaders < requiredreaders && acceptedreaders < m_readerQueue.Count)
+				{
+					var rd = m_readerQueue[acceptedreaders];
+
+					Exception offerError = null;
+					var accepted = false;
+					try
 					{
-						// Withdraw all offered reads
-						await Task.WhenAll(
-							m_readerQueue
-								.Take(acceptedreaders)
-								.Select(x => 
-									x.Offer == null 
-									? Task.FromResult(true) 
-									: x.Offer.WithdrawAsync(this)
-								)
-						).ConfigureAwait(false);
-
-						if (await acceptedwriter.ConfigureAwait(false))
-							if (m_writerQueue.Count > 0 && m_writerQueue[0].Offer != null)
-								await m_writerQueue[0].Offer.WithdrawAsync(this).ConfigureAwait(false);
-
-						return processed;
+						accepted =
+							rd.Source.Task.Status == TaskStatus.WaitingForActivation
+							&& (rd.Offer == null || await rd.Offer.OfferAsync(this).ConfigureAwait(false));
+					}
+					catch (Exception ex)
+					{
+						offerError = ex;
 					}
 
-					// Grab all the required items
-					var successlist = m_readerQueue.Skip(acceptedreaders).Take(requiredreaders).Select(x =>
+					if (accepted)
 					{
-						if (x.Offer == null)
-							return Task.FromResult(true);
-						if (x.Source != null && x.Source.Task.Status != TaskStatus.WaitingForActivation)
-							return Task.FromResult(false);
-
-						return x.Offer.OfferAsync(this);
-					}).ToArray();
-
-					await Task.WhenAll(successlist).ConfigureAwait(false);
-					if (!await acceptedwriter.ConfigureAwait(false))
-						acceptedwriter = Offer(m_writerQueue[0]);
+						acceptedreaders++;
+					}
 					else
-						haswriter = true;
-
-					var accepted = 0;
-					for (var i = successlist.Length - 1; i >= 0; i--)
-						if (successlist[i].IsCanceled)
-						{
-							m_readerQueue[acceptedreaders + i].Source.TrySetCanceled();
-							m_readerQueue.RemoveAt(acceptedreaders + i);
-						}
-						else if (successlist[i].IsFaulted)
-						{
-							m_readerQueue[acceptedreaders + i].Source.TrySetException(successlist[i].Exception);
-							m_readerQueue.RemoveAt(acceptedreaders + i);
-						}
-						else if (successlist[i].IsCompleted)
-							accepted++;
+					{
+						// The reader has timed out, is cancelled, or was served elsewhere
+						m_readerQueue.RemoveAt(acceptedreaders);
+						if (offerError != null)
+							TrySetException(rd, offerError);
 						else
-							throw new InvalidOperationException("Unexpected state for two-phase probe");
+							TrySetCancelled(rd);
 
-					acceptedreaders += accepted;
+						processed |= caller == rd.Source.Task;
+					}
+				}
+
+				// If we cannot satisfy the constraint, withdraw all offers and wait for more readers
+				if (acceptedreaders < requiredreaders)
+				{
+					for (var i = 0; i < acceptedreaders; i++)
+						if (m_readerQueue[i].Offer != null)
+							await m_readerQueue[i].Offer.WithdrawAsync(this).ConfigureAwait(false);
+
+					if (wr.Offer != null)
+						await wr.Offer.WithdrawAsync(this).ConfigureAwait(false);
+
+					break;
 				}
 
 				// We have all the readers and a writer
 				m_initialBarrierSize = -1;
-				var wr = m_writerQueue[0];
 
-				for (var i = acceptedreaders - 1; i >= 0; i--)
+				var readers = new ReaderEntry[acceptedreaders];
+				for (var i = 0; i < acceptedreaders; i++)
+					readers[i] = m_readerQueue[i];
+
+				m_writerQueue.RemoveAt(0);
+				m_readerQueue.RemoveFromFront(acceptedreaders);
+
+				// Complete the two-phase sequence for all parties
+				if (wr.Offer != null)
+					await wr.Offer.CommitAsync(this).ConfigureAwait(false);
+
+				foreach (var rd in readers)
+					if (rd.Offer != null)
+						await rd.Offer.CommitAsync(this).ConfigureAwait(false);
+
+				foreach (var rd in readers)
 				{
-					var tcs = m_readerQueue[i].Source;
-					if (tcs != null)
-					{
-						ThreadPool.QueueItem(() => tcs.SetResult(wr.Value));
-						processed |= tcs.Task == caller;
-					}
+					processed |= caller == rd.Source.Task;
+					SetResult(rd, wr.Value);
 				}
 
 				if (wr.Source != null)
 				{
-					ThreadPool.QueueItem(() => wr.Source.SetResult(true));
-					processed |= wr.Source.Task == caller;
+					processed |= caller == wr.Source.Task;
+					SetResult(wr, true);
 				}
 
-				m_writerQueue.RemoveAt(0);
-				m_readerQueue.RemoveRange(0, acceptedreaders);
+				// Release a waiting writer if there is now space in the buffer
+				await ProcessWriteQueueBufferAfterReadAsync(true).ConfigureAwait(false);
 
+				// If this was the last item before the retirement, 
+				// flush all following and set the retired flag
+				await EmptyQueueIfRetiredAsync(true).ConfigureAwait(false);
 			}
 
-			return processed || (caller != null && caller.Status != TaskStatus.WaitingForActivation);
+			return processed || m_isRetired || (caller != null && caller.Status != TaskStatus.WaitingForActivation);
 		}
 
 		/// <summary>
@@ -153,7 +163,7 @@ namespace CoCoL
 		{
 			await base.LeaveAsync(asReader).ConfigureAwait(false);
 			if (asReader)
-				using (await m_asynclock.LockAsync())
+				using (await m_asynclock.LockAsync().ConfigureAwait(false))
 					if (m_joinedReaderCount >= Math.Max(m_initialBarrierSize, m_minimumReaders))
 						await MatchReadersAndWriters(true, null).ConfigureAwait(false);
 				
@@ -172,11 +182,11 @@ namespace CoCoL
 		/// <param name="value">The minimum number of readers.</param>
 		public async Task SetMinimumReadersAsync(int value)
 		{
-			using (await m_asynclock.LockAsync())
+			using (await m_asynclock.LockAsync().ConfigureAwait(false))
 				if (m_minimumReaders != value)
 				{
-					if (m_minimumReaders > 0 && m_maxPendingReaders < m_minimumReaders)
-						throw new ArgumentOutOfRangeException(string.Format("The value requests {0} readers waiting, but the channel only allows {1} waiting readers", m_minimumReaders, m_maxPendingReaders));
+					if (value > 0 && m_maxPendingReaders > 0 && m_maxPendingReaders < value)
+						throw new ArgumentOutOfRangeException(nameof(value), string.Format("The value requests {0} readers waiting, but the channel only allows {1} waiting readers", value, m_maxPendingReaders));
 				
 					m_minimumReaders = value;
 					await MatchReadersAndWriters(true, null).ConfigureAwait(false);
@@ -195,11 +205,11 @@ namespace CoCoL
 		/// <param name="value">The minimum number of processes reqquired before the next broadcast.</param>
 		public async Task SetNextBarrierCountAsync(int value)
 		{
-			using (await m_asynclock.LockAsync())
+			using (await m_asynclock.LockAsync().ConfigureAwait(false))
 				if (m_initialBarrierSize != value)
 				{
-					if (m_initialBarrierSize > 0 && m_maxPendingReaders < m_initialBarrierSize)
-						throw new ArgumentOutOfRangeException(string.Format("The value requests {0} readers waiting, but the channel only allows {1} waiting readers", m_initialBarrierSize, m_maxPendingReaders));
+					if (value > 0 && m_maxPendingReaders > 0 && m_maxPendingReaders < value)
+						throw new ArgumentOutOfRangeException(nameof(value), string.Format("The value requests {0} readers waiting, but the channel only allows {1} waiting readers", value, m_maxPendingReaders));
 				
 					m_initialBarrierSize = value;
 					await MatchReadersAndWriters(true, null).ConfigureAwait(false);

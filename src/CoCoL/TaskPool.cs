@@ -179,12 +179,22 @@ namespace CoCoL
                 async self =>
                 {
                     using (var tp = new TaskPool<T>(maxparallel, errorHandler))
-                        while (true)
+                    {
+                        try
                         {
-                            if (token.IsCancellationRequested)
-                                throw new TaskCanceledException();
-                            await tp.Run(await source.ReadAsync(), handler).ConfigureAwait(false);
+                            while (true)
+                            {
+                                if (token.IsCancellationRequested)
+                                    throw new TaskCanceledException();
+                                await tp.Run(await source.ReadAsync().ConfigureAwait(false), handler).ConfigureAwait(false);
+                            }
                         }
+                        finally
+                        {
+                            // The handlers that are still running must complete before we report completion
+                            await tp.ShutdownAsync().ConfigureAwait(false);
+                        }
+                    }
                 });
         }    
     }
@@ -260,6 +270,9 @@ namespace CoCoL
         /// <param name="errorHandler">An optional error handler</param>
         public TaskPool(int maxtasks, Func<T, Exception, Task> errorHandler = null)
         {
+            if (maxtasks <= 0)
+                throw new ArgumentOutOfRangeException(nameof(maxtasks), maxtasks, "The size of the pool must be greater than zero");
+
             m_max_tasks = maxtasks;
             m_errorHandler = errorHandler;
         }
@@ -290,10 +303,20 @@ namespace CoCoL
 
                     // Handle any errors
                     if (m_errorHandler != null && (m.IsFaulted || m.IsCanceled))
-                        Task.Run(() => m_errorHandler(t, m.IsFaulted ? m.Exception : (Exception)new TaskCanceledException()))
-                            .FireAndForget();
+                        InvokeErrorHandler(t, m).FireAndForget();
                 }
             }
+        }
+
+        /// <summary>
+        /// Invokes the error handler for a failed task
+        /// </summary>
+        /// <param name="argument">The argument the task was started with.</param>
+        /// <param name="task">The failed task.</param>
+        /// <returns>The task running the error handler.</returns>
+        private Task InvokeErrorHandler(T argument, Task task)
+        {
+            return Task.Run(() => m_errorHandler(argument, task.IsFaulted ? task.Exception : (Exception)new TaskCanceledException()));
         }
 
         /// <summary>
@@ -319,8 +342,12 @@ namespace CoCoL
             if (m_terminate != null)
                 throw new ObjectDisposedException(nameof(TaskPool));
             
-            using (await m_lock.LockAsync())
+            using (await m_lock.LockAsync().ConfigureAwait(false))
             {
+                // The pool may have been terminated while we were waiting for the lock
+                if (m_terminate != null)
+                    throw new ObjectDisposedException(nameof(TaskPool));
+
                 // Make room for another task
                 await EnsureRunnerSpace().ConfigureAwait(false);
 
@@ -357,7 +384,7 @@ namespace CoCoL
             List<Task> active;
 
             // Make sure we are the next in queue
-            using (await m_lock.LockAsync())
+            using (await m_lock.LockAsync().ConfigureAwait(false))
                 active = new List<Task>(m_active);
 
             // Now wait for all to complete
@@ -373,22 +400,43 @@ namespace CoCoL
         /// garbage collector can reclaim the memory that the <see cref="T:CoCoL.TaskPool`1"/> was occupying.</remarks>
         public void Dispose()
         {
-            if (m_terminate == null)
-            {
-                m_terminate = new TaskCompletionSource<bool>();
+            // Only the first call starts the termination
+            if (System.Threading.Interlocked.CompareExchange(ref m_terminate, new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously), null) == null)
+                TerminateAsync().FireAndForget();
+        }
 
+        /// <summary>
+        /// Waits for all running tasks, reports their errors, and signals the termination
+        /// </summary>
+        private async Task TerminateAsync()
+        {
+            try
+            {
                 // Grab the lock, preventing new entries
-                m_lock.LockAsync().ContinueWith(lck =>
+                using (await m_lock.LockAsync().ConfigureAwait(false))
                 {
                     // Wait for all active to complete
-                    Task.WhenAll(m_active).ContinueWith(x =>
-                    {
-                        // Signal that we are now done
-                        m_terminate.SetResult(true);
-                        // Release the lock, in case some weirdness would otherwise have it locked
-                        lck.Result.Dispose();
-                    });
-                });
+                    try { await Task.WhenAll(m_active).ConfigureAwait(false); }
+                    catch { /* Failures are reported through the error handler */ }
+
+                    // The tasks that were still running have not had their errors reported
+                    var handlers = new List<Task>();
+                    if (m_errorHandler != null)
+                        for (var i = 0; i < m_active.Count; i++)
+                            if (m_active[i].IsFaulted || m_active[i].IsCanceled)
+                                handlers.Add(InvokeErrorHandler(m_arguments[i], m_active[i]));
+
+                    m_active.Clear();
+                    m_arguments.Clear();
+
+                    try { await Task.WhenAll(handlers).ConfigureAwait(false); }
+                    catch { /* A failing error handler cannot be reported anywhere */ }
+                }
+            }
+            finally
+            {
+                // Signal that we are now done
+                m_terminate.TrySetResult(true);
             }
         }
     }

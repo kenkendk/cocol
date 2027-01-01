@@ -64,6 +64,11 @@ namespace CoCoL
         public DateTime Expires { get; private set; }
 
         /// <summary>
+        /// The time the offer expires in UTC, which is what the offer is evaluated against
+        /// </summary>
+        internal DateTime ExpiresUtc { get; private set; }
+
+        /// <summary>
         /// The cancellation token
         /// </summary>
         public CancellationToken CancelToken { get; private set; }
@@ -71,7 +76,7 @@ namespace CoCoL
         /// <summary>
         /// Flag to track if the probe phase is complete.
         /// </summary>
-        private bool m_probeComplete = false;
+        private volatile bool m_probeComplete = false;
 
         /// <summary>
         /// Initializes a new instance of the <see cref="T:CoCoL.TimeoutOffer"/> class.
@@ -88,8 +93,12 @@ namespace CoCoL
         /// <param name="expires">The time when the offer expires.</param>
         /// <param name="cancelToken">The cancellation token</param>
         public TimeoutOffer(TimeSpan expires, CancellationToken cancelToken)
-            : this(expires == Timeout.Infinite ? Timeout.InfiniteDateTime : DateTime.Now + expires, cancelToken)
         {
+            CancelToken = cancelToken;
+
+            // The deadline is computed in UTC, so it is not affected by daylight saving changes
+            ExpiresUtc = Timeout.GetUtcExpiration(expires);
+            Expires = ExpiresUtc.Ticks == 0 ? Timeout.InfiniteDateTime : ExpiresUtc.ToLocalTime();
         }
 
         /// <summary>
@@ -110,6 +119,7 @@ namespace CoCoL
         {
             CancelToken = cancelToken;
             Expires = expires;
+            ExpiresUtc = Timeout.ToUtc(expires);
         }
 
 
@@ -138,7 +148,7 @@ namespace CoCoL
         }
 
         /// <inheritdoc />
-        public bool IsExpired => m_probeComplete && Expires != Timeout.InfiniteDateTime && DateTime.Now > Expires;
+        public bool IsExpired => m_probeComplete && ExpiresUtc.Ticks != 0 && DateTime.UtcNow > ExpiresUtc;
 
     }
 
@@ -154,9 +164,22 @@ namespace CoCoL
 		private const int TRUE = 1;
 
 		/// <summary>
+		/// A completed task
+		/// </summary>
+		private static readonly Task s_done = Task.FromResult(true);
+		/// <summary>
+		/// A completed task signalling an accepted offer
+		/// </summary>
+		private static readonly Task<bool> s_accept = Task.FromResult(true);
+		/// <summary>
+		/// A completed task signalling a declined offer
+		/// </summary>
+		private static readonly Task<bool> s_decline = Task.FromResult(false);
+
+		/// <summary>
 		/// True if this item is already taken, false otherwise
 		/// </summary>
-		private bool m_taken = false;
+		private volatile bool m_taken = false;
 		/// <summary>
 		/// The lock for providing exclusive access
 		/// </summary>
@@ -170,7 +193,7 @@ namespace CoCoL
 		/// </summary>
 		private readonly TaskCompletionSource<T> m_tcs;
         /// <summary>
-        /// The time the offer expires
+        /// The time the offer expires, in UTC
         /// </summary>
         private readonly DateTime m_expires;
 		/// <summary>
@@ -185,6 +208,15 @@ namespace CoCoL
 		/// The offer caller instance
 		/// </summary>
 		private object m_offerCaller = null;
+		/// <summary>
+		/// A failure that was reported while an offer was outstanding,
+		/// and which is delivered if that offer ends up being withdrawn
+		/// </summary>
+		private Action m_pendingFailure = null;
+		/// <summary>
+		/// The callback registered with the expiration manager, if any
+		/// </summary>
+		private Action m_expirationCallback = null;
         /// <summary>
         /// The cancellation token
         /// </summary>
@@ -211,7 +243,7 @@ namespace CoCoL
         public SingleOffer(TaskCompletionSource<T> tcs, DateTime timeout, CancellationToken cancelToken = default(CancellationToken)) 
 		{
 			m_tcs = tcs;
-			m_expires = timeout;
+			m_expires = Timeout.ToUtc(timeout);
             CancelToken = cancelToken;
 		}
 
@@ -238,12 +270,13 @@ namespace CoCoL
 		public Task<bool> OfferAsync(object caller)
 		{
 			if (m_taken || m_isFirst != TRUE)
-				return Task.FromResult(false);
+				return s_decline;
 
             lock (m_lock)
             {
-                if (CancelToken.IsCancellationRequested)
-                    return Task.FromResult(false);
+                // Re-check under the lock, as a timeout or failure may have claimed the offer
+                if (m_taken || m_isFirst != TRUE || m_pendingFailure != null || CancelToken.IsCancellationRequested)
+                    return s_decline;
 
                 if (m_isLocked)
                 {
@@ -260,9 +293,22 @@ namespace CoCoL
 
                     m_isLocked = true;
                     m_offerCaller = caller;
-                    return Task.FromResult(true);
+                    return s_accept;
                 }
             }
+		}
+
+		/// <summary>
+		/// Declines all offers that are waiting for the current offer to complete.
+		/// Must be called while holding the lock.
+		/// </summary>
+		private void DeclineQueuedOffers()
+		{
+			while (m_offers.Count > 0)
+			{
+				var offer = m_offers.Dequeue();
+				ThreadPool.QueueItem(() => offer.Key.TrySetResult(false));
+			}
 		}
 
 		/// <summary>
@@ -274,21 +320,35 @@ namespace CoCoL
 			System.Diagnostics.Debug.Assert(m_taken == false, "Item was taken before commit");
 
 			m_taken = true;
-			if (m_commitCallback != null)
-				m_commitCallback(caller);
 
-			lock (m_lock)
+			try
 			{
-				m_isLocked = false;
-				m_offerCaller = null;
-				while (m_offers.Count > 0)
+				if (m_commitCallback != null)
+					m_commitCallback(caller);
+			}
+			finally
+			{
+				// Even if the callback fails, the offer must be released,
+				// otherwise other channels wait forever on this offer
+				lock (m_lock)
 				{
-					var offer = m_offers.Dequeue();
-					ThreadPool.QueueItem(() => offer.Key.TrySetResult(false));
+					m_isLocked = false;
+					m_offerCaller = null;
+
+					// The commit wins over any timeout or failure that arrived during the offer
+					m_pendingFailure = null;
+					DeclineQueuedOffers();
+
+					// The timeout is no longer needed, so avoid keeping this instance alive until it expires
+					if (m_expirationCallback != null)
+					{
+						ExpirationManager.RemoveExpirationCallback(m_expires, m_expirationCallback);
+						m_expirationCallback = null;
+					}
 				}
 			}
 
-			return Task.FromResult(true);
+			return s_done;
 		}
 
 		/// <summary>
@@ -299,9 +359,23 @@ namespace CoCoL
 		{
 			System.Diagnostics.Debug.Assert(m_taken == false, "Item was taken before withdraw");
 
+			Action failure = null;
+
 			lock (m_lock)
 			{
-				if (m_offers.Count > 0)
+				if (m_pendingFailure != null)
+				{
+					// A timeout or failure arrived while the offer was outstanding,
+					// now that the offer did not succeed, the failure is the result
+					if (AtomicIsFirst())
+						failure = m_pendingFailure;
+
+					m_pendingFailure = null;
+					m_isLocked = false;
+					m_offerCaller = null;
+					DeclineQueuedOffers();
+				}
+				else if (m_offers.Count > 0)
 				{
 					var offer = m_offers.Dequeue();
 					m_offerCaller = offer.Value;
@@ -315,7 +389,10 @@ namespace CoCoL
 				}
 			}
 
-			return Task.FromResult(true);
+			if (failure != null)
+				failure();
+
+			return s_done;
 		}
 
 		/// <summary>
@@ -329,12 +406,41 @@ namespace CoCoL
 		}
 
 		/// <summary>
+		/// Attempts to complete the request with a failure, such as a timeout.
+		/// If the offer is already committed the failure is ignored, as the committed
+		/// operation has consumed or delivered a value, and must be the result.
+		/// If an offer is outstanding, the failure is delivered only if that offer is withdrawn.
+		/// </summary>
+		/// <param name="setFailure">The method that signals the failure.</param>
+		internal void TryFail(Action setFailure)
+		{
+			lock (m_lock)
+			{
+				if (m_taken)
+					return;
+
+				if (m_isLocked)
+				{
+					// The outcome depends on the outstanding offer
+					if (m_pendingFailure == null)
+						m_pendingFailure = setFailure;
+					return;
+				}
+
+				if (!AtomicIsFirst())
+					return;
+			}
+
+			setFailure();
+		}
+
+		/// <summary>
 		/// Callback method that activates expiration
 		/// </summary>
 		private void ExpirationCallback()
 		{
-			if (AtomicIsFirst())
-				m_tcs.SetException(new TimeoutException());
+			if (m_tcs != null)
+				TryFail(() => m_tcs.TrySetException(new TimeoutException()));
 		}
 
 		/// <summary>
@@ -344,17 +450,25 @@ namespace CoCoL
 		{
 			// If there is no timeout, do nothing
 			// If we are already completed, do nothing
-			if (m_expires == Timeout.InfiniteDateTime || IsTaken)
+			if (m_expires.Ticks == 0 || IsTaken)
 				return;
 
 			// If the timeout has occurred, set the timeout
-			if (m_expires < DateTime.Now)
+			if (m_expires < DateTime.UtcNow)
+			{
 				ExpirationCallback();
+				return;
+			}
 
 			// Register the timeout callback
-			else
-				ExpirationManager.AddExpirationCallback(m_expires, ExpirationCallback);
+			lock (m_lock)
+			{
+				if (m_taken || m_isFirst != TRUE || m_expirationCallback != null)
+					return;
+
+				m_expirationCallback = ExpirationCallback;
+				ExpirationManager.AddExpirationCallback(m_expires, m_expirationCallback);
+			}
 		}
 	}
 }
-

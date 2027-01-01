@@ -59,7 +59,7 @@ namespace CoCoL
 		/// <param name="offer">The two-phase offer.</param>
 		public async Task<object> ReadAsync(IUntypedChannel channel, ITwoPhaseOffer offer)
 		{
-			return (await (channel as IReadChannel<T>).ReadAsync(offer));
+			return (await (channel as IReadChannel<T>).ReadAsync(offer).ConfigureAwait(false));
 		}
 
 		/// <summary>
@@ -112,6 +112,16 @@ namespace CoCoL
 	internal static class UntypedAccessMethods
 	{
 		/// <summary>
+		/// The cached read accessors, keyed by the channel implementation type
+		/// </summary>
+		private static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, IGenericTypeHelper> s_readAccessors = new System.Collections.Concurrent.ConcurrentDictionary<Type, IGenericTypeHelper>();
+
+		/// <summary>
+		/// The cached write accessors, keyed by the channel implementation type
+		/// </summary>
+		private static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, IGenericTypeHelper> s_writeAccessors = new System.Collections.Concurrent.ConcurrentDictionary<Type, IGenericTypeHelper>();
+
+		/// <summary>
 		/// Gets the IReadChannel&lt;&gt; interface from an untyped channel instance
 		/// </summary>
 		/// <returns>The IReadChannel&lt;&gt; interface.</returns>
@@ -139,8 +149,11 @@ namespace CoCoL
 		/// <param name="item">The item to create the interface for.</param>
 		public static IGenericTypeHelper CreateReadAccessor(this IUntypedChannel item)
 		{
-			var readinterface = ReadInterface(item);
-			return (IGenericTypeHelper)Activator.CreateInstance(typeof(GenericTypeHelper<>).MakeGenericType(readinterface.GenericTypeArguments));
+			if (item == null)
+				throw new ArgumentNullException(nameof(item));
+
+			// The reflection lookup is expensive, and the result only depends on the type
+			return s_readAccessors.GetOrAdd(item.GetType(), _ => CreateAccessor(ReadInterface(item).GenericTypeArguments[0]));
 		}
 
 		/// <summary>
@@ -150,8 +163,11 @@ namespace CoCoL
 		/// <param name="item">The item to create the interface for.</param>
 		public static IGenericTypeHelper CreateWriteAccessor(this IUntypedChannel item)
 		{
-			var writeinterface = WriteInterface(item);
-			return (IGenericTypeHelper)Activator.CreateInstance(typeof(GenericTypeHelper<>).MakeGenericType(writeinterface.GenericTypeArguments));
+			if (item == null)
+				throw new ArgumentNullException(nameof(item));
+
+			// The reflection lookup is expensive, and the result only depends on the type
+			return s_writeAccessors.GetOrAdd(item.GetType(), _ => CreateAccessor(WriteInterface(item).GenericTypeArguments[0]));
 		}
 
 		/// <summary>

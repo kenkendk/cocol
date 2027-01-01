@@ -49,6 +49,8 @@ namespace CoCoL
                 throw new ArgumentNullException(nameof(channel));
             if (handler == null)
                 throw new ArgumentNullException(nameof(handler));
+            if (maxparallel <= 0)
+                throw new ArgumentOutOfRangeException(nameof(maxparallel), maxparallel, "The number of parallel handlers must be greater than zero");
 
             return AutomationExtensions.RunTask(
                 new { Source = channel },
@@ -66,35 +68,44 @@ namespace CoCoL
                         if (t == pending[0])
                         {
                             // Did it work?
-                            if (t.IsCompleted && !(t.IsCanceled || t.IsFaulted))
+                            if (t.Status == TaskStatus.RanToCompletion)
                             {
-                                if (pending.Count > maxparallel)
-                                    pending[0] = null;
-                                else
-                                    pending[0] = Task.Run(() => self.Source.ReadAsync());
-
                                 // Unwrap the data
-                                var data = await ((Task<T>)t).ConfigureAwait(false);
+                                var data = ((Task<T>)t).Result;
 
                                 // Add the handler process to the queue
                                 pending.Add(Task.Run(() => handler(data)));
+
+                                // Only start a new read if there is room for another handler,
+                                // otherwise we would end up running more than the maximum
+                                if (pending.Count - 1 >= maxparallel)
+                                    pending[0] = null;
+                                else
+                                    pending[0] = self.Source.ReadAsync();
                             }
                             // Otherwise we are probably being terminated
                             else
                             {
                                 await Task.WhenAll(pending.Skip(1)).ConfigureAwait(false);
-
                                 // Re-throw the error
                                 await t.ConfigureAwait(false);
                             }
                         }
-
                         // Non-reader completed, move on
                         else
                         {
                             pending.Remove(t);
-                            // We have space, so accept a new read, if required
 
+                            // A failed handler stops the process, just as a failed read does
+                            if (t.IsFaulted || t.IsCanceled)
+                            {
+                                try { await Task.WhenAll(pending.Skip(1)).ConfigureAwait(false); }
+                                catch { /* The first error is the one reported */ }
+
+                                await t.ConfigureAwait(false);
+                            }
+
+                            // We have space, so accept a new read, if required
                             if (pending[0] == null)
                                 pending[0] = self.Source.ReadAsync();
                         }
@@ -229,9 +240,12 @@ namespace CoCoL
                                     var any = false;
                                     for (var i = lst.Count - 1; i >= 0; i--)
                                     {
-                                        any |= await lst[i].IsRetiredAsync.ConfigureAwait(false);
-                                        if (any)
+                                        // Only the retired channels are removed
+                                        if (await lst[i].IsRetiredAsync.ConfigureAwait(false))
+                                        {
+                                            any = true;
                                             lst.RemoveAt(i);
+                                        }
                                     }
 
                                     if (lst.Count > 0 && any)

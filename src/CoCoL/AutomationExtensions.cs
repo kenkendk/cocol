@@ -66,7 +66,7 @@ namespace CoCoL
 					AutoWireChannelsDirect(x, scope);
 			}
 
-			return AutoWireChannelsDirect(item);
+			return AutoWireChannelsDirect(item, scope);
 		}
 
 		private static void JoinChannel(object item, Type definedtype)
@@ -395,7 +395,7 @@ namespace CoCoL
 		{
 			if (self is RetiredException)
 				return true;
-			else if (self is AggregateException && ((AggregateException)self).Flatten().InnerExceptions.First() is RetiredException)
+			else if (self is AggregateException && ((AggregateException)self).Flatten().InnerExceptions.FirstOrDefault() is RetiredException)
 				return true;
 
 			return false;
@@ -408,9 +408,9 @@ namespace CoCoL
 		/// <param name="self">The exception to investigate.</param>
 		public static bool IsTimeoutException(this Exception self)
 		{
-			if (self is RetiredException)
+			if (self is TimeoutException)
 				return true;
-			else if (self is AggregateException && ((AggregateException)self).Flatten().InnerExceptions.First() is TimeoutException)
+			else if (self is AggregateException && ((AggregateException)self).Flatten().InnerExceptions.FirstOrDefault() is TimeoutException)
 				return true;
 
 			return false;

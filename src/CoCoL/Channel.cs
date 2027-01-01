@@ -183,9 +183,9 @@ namespace CoCoL
 			public bool IsCancelled => Offer is ICancelAbleOffer canOffer && canOffer.CancelToken.IsCancellationRequested;
 
 			/// <summary>
-			/// Gets a value representing the expiration time of this entry
+			/// Gets a value representing the expiration time of this entry in UTC
 			/// </summary>
-			public DateTime Expires => Offer is IExpiringOffer expOffer ? expOffer.Expires : new DateTime(0);
+			public DateTime Expires => Offer is TimeoutOffer timeoutOffer ? timeoutOffer.ExpiresUtc : Offer is IExpiringOffer expOffer ? Timeout.ToUtc(expOffer.Expires) : new DateTime(0);
 
 			/// <summary>
 			/// Signals that the probe phase has finished
@@ -220,10 +220,6 @@ namespace CoCoL
 			/// The callback method for reporting progress
 			/// </summary>
 			public readonly TaskCompletionSource<bool> Source;
-			/// <summary>
-			/// The cancellation token
-			/// </summary>
-			public readonly CancellationToken CancelToken;
 			/// <summary>
 			/// The value being written
 			/// </summary>
@@ -277,9 +273,9 @@ namespace CoCoL
 			public bool IsCancelled => Offer is ICancelAbleOffer && ((ICancelAbleOffer)Offer).CancelToken.IsCancellationRequested;
 
 			/// <summary>
-			/// Gets a value representing the expiration time of this entry
+			/// Gets a value representing the expiration time of this entry in UTC
 			/// </summary>
-			public DateTime Expires => Offer is IExpiringOffer ? ((IExpiringOffer)Offer).Expires : new DateTime(0);
+			public DateTime Expires => Offer is TimeoutOffer timeoutOffer ? timeoutOffer.ExpiresUtc : Offer is IExpiringOffer expOffer ? Timeout.ToUtc(expOffer.Expires) : new DateTime(0);
 
 			/// <summary>
 			/// Signals that the probe phase has finished
@@ -303,12 +299,12 @@ namespace CoCoL
 		/// <summary>
 		/// The queue with pending readers
 		/// </summary>
-		protected List<ReaderEntry> m_readerQueue = new List<ReaderEntry>(1);
+		private protected Deque<ReaderEntry> m_readerQueue = new Deque<ReaderEntry>();
 
 		/// <summary>
 		/// The queue with pending writers
 		/// </summary>
-		protected List<WriterEntry> m_writerQueue = new List<WriterEntry>(1);
+		private protected Deque<WriterEntry> m_writerQueue = new Deque<WriterEntry>();
 
 		/// <summary>
 		/// The maximal size of the queue
@@ -363,6 +359,21 @@ namespace CoCoL
 		protected int m_readerQueueCleanup = MIN_QUEUE_CLEANUP_THRESHOLD;
 
 		/// <summary>
+		/// The UTC ticks of the earliest expiration callback that is registered and has not yet run, or zero if there is none
+		/// </summary>
+		private long m_nextExpiration = 0;
+
+		/// <summary>
+		/// The callback invoked when a cancellation token for a pending request is triggered
+		/// </summary>
+		private static readonly Action<object> s_cancelCallback = state => ((Channel<T>)state).ExpireItemsAsync(-1).FireAndForget();
+
+		/// <summary>
+		/// The callback that removes a cancellation registration once the request has completed
+		/// </summary>
+		private static readonly Action<Task, object> s_unregisterCallback = (_, state) => ((CancellationTokenRegistration)state).Unregister();
+
+		/// <summary>
 		/// The maximum number of pending readers to allow
 		/// </summary>
 		protected readonly int m_maxPendingReaders;
@@ -408,7 +419,7 @@ namespace CoCoL
 		/// <returns>The is retired async.</returns>
 		protected async Task<bool> GetIsRetiredAsync()
 		{
-			using (await m_asynclock.LockAsync())
+			using (await m_asynclock.LockAsync().ConfigureAwait(false))
 				return m_isRetired;
 		}
 
@@ -522,7 +533,11 @@ namespace CoCoL
 				{
 					offerWriter = await Offer(wr).ConfigureAwait(false);
 					if (!offerWriter)
+					{
+						// The entry was removed and signalled, which may not be visible on the task yet
+						processed |= wr.Source != null && caller == wr.Source.Task;
 						continue;
+					}
 
 					offerReader = await Offer(rd).ConfigureAwait(false);
 				}
@@ -530,7 +545,11 @@ namespace CoCoL
 				{
 					offerReader = await Offer(rd).ConfigureAwait(false);
 					if (!offerReader)
+					{
+						// The entry was removed and signalled, which may not be visible on the task yet
+						processed |= caller == rd.Source.Task;
 						continue;
+					}
 
 					offerWriter = await Offer(wr).ConfigureAwait(false);
 				}
@@ -545,6 +564,11 @@ namespace CoCoL
 				// withdraw the offer from the other end
 				if (!(offerReader && offerWriter))
 				{
+					if (!offerWriter)
+						processed |= wr.Source != null && caller == wr.Source.Task;
+					if (!offerReader)
+						processed |= caller == rd.Source.Task;
+
 					if (wr.Offer != null && offerWriter)
 						await wr.Offer.WithdrawAsync(this).ConfigureAwait(false);
 
@@ -585,7 +609,7 @@ namespace CoCoL
 				}
 			}
 
-			return processed || caller.Status != TaskStatus.WaitingForActivation;
+			return processed || m_isRetired || caller.Status != TaskStatus.WaitingForActivation;
 		}
 
 		/// <summary>
@@ -606,7 +630,7 @@ namespace CoCoL
 			if (rd.IsCancelled)
 				throw new TaskCanceledException();
 
-			using (await m_asynclock.LockAsync())
+			using (await m_asynclock.LockAsync().ConfigureAwait(false))
 			{
 				if (m_isRetired)
 				{
@@ -670,10 +694,13 @@ namespace CoCoL
 						// If we have expanded the queue with a new batch, see if we can purge old entries
 						m_readerQueueCleanup = await PerformQueueCleanupAsync(m_readerQueue, true, m_readerQueueCleanup).ConfigureAwait(false);
 
-						if (rd.Offer is IExpiringOffer && ((IExpiringOffer)rd.Offer).Expires != Timeout.InfiniteDateTime)
-							ExpirationManager.AddExpirationCallback(((IExpiringOffer)rd.Offer).Expires, () => ExpireItemsAsync().FireAndForget());
-						if (rd.Offer is ICancelAbleOffer cancelAbleOffer && cancelAbleOffer.CancelToken.CanBeCanceled)
-							cancelAbleOffer.CancelToken.Register(() => ExpireItemsAsync().FireAndForget());
+						// Only set up the timeout and cancellation if the request is still pending
+						if (rd.Source.Task.Status == TaskStatus.WaitingForActivation)
+						{
+							ScheduleExpiration(rd.Expires);
+							if (rd.Offer is ICancelAbleOffer cancelAbleOffer)
+								RegisterCancellation(cancelAbleOffer.CancelToken, rd.Source.Task);
+						}
 					}
 				}
 			}
@@ -701,7 +728,7 @@ namespace CoCoL
 			if (wr.IsCancelled)
 				throw new TaskCanceledException();
 
-			using (await m_asynclock.LockAsync())
+			using (await m_asynclock.LockAsync().ConfigureAwait(false))
 			{
 				if (m_isRetired)
 				{
@@ -718,17 +745,36 @@ namespace CoCoL
 					// If we have a buffer slot to use
 					if (m_writerQueue.Count <= m_bufferSize && m_retireCount < 0)
 					{
-						if (offer == null || await offer.OfferAsync(this))
+						Exception offerError = null;
+						var accepted = false;
+						try
 						{
+							accepted = offer == null || await offer.OfferAsync(this).ConfigureAwait(false);
+						}
+						catch (Exception ex)
+						{
+							offerError = ex;
+						}
+
+						if (accepted)
+						{
+							// The value is now buffered, and the entry stays in the queue without a waiting writer
+							m_writerQueue[m_writerQueue.Count - 1] = new WriterEntry(value);
+
 							if (offer != null)
 								await offer.CommitAsync(this).ConfigureAwait(false);
 
-							m_writerQueue[m_writerQueue.Count - 1] = new WriterEntry(value);
 							TrySetResult(wr, true);
 						}
 						else
 						{
-							TrySetCancelled(wr);
+							// The request is not going to be completed,
+							// so it must not occupy a slot in the buffer
+							m_writerQueue.RemoveAt(m_writerQueue.Count - 1);
+							if (offerError != null)
+								TrySetException(wr, offerError);
+							else
+								TrySetCancelled(wr);
 						}
 
 						// For good measure, we also make sure the probe phase is completed
@@ -787,11 +833,13 @@ namespace CoCoL
 							// If we have expanded the queue with a new batch, see if we can purge old entries
 							m_writerQueueCleanup = await PerformQueueCleanupAsync(m_writerQueue, true, m_writerQueueCleanup).ConfigureAwait(false);
 
-							if (wr.Offer is IExpiringOffer && ((IExpiringOffer)wr.Offer).Expires != Timeout.InfiniteDateTime)
-								ExpirationManager.AddExpirationCallback(((IExpiringOffer)wr.Offer).Expires, () => ExpireItemsAsync().FireAndForget());
-
-							if (wr.Offer is ICancelAbleOffer cancelAbleOffer && cancelAbleOffer.CancelToken.CanBeCanceled)
-								cancelAbleOffer.CancelToken.Register(() => ExpireItemsAsync().FireAndForget());
+							// Only set up the timeout and cancellation if the request is still pending
+							if (wr.Source.Task.Status == TaskStatus.WaitingForActivation)
+							{
+								ScheduleExpiration(wr.Expires);
+								if (wr.Offer is ICancelAbleOffer cancelAbleOffer)
+									RegisterCancellation(cancelAbleOffer.CancelToken, wr.Source.Task);
+							}
 						}
 					}
 				}
@@ -808,24 +856,41 @@ namespace CoCoL
 		/// <param name="queueCleanup">The threshold parameter.</param>
 		/// <param name="isLocked"><c>True</c> if we are already holding the lock, <c>false</c> otherwise</param>
 		/// <typeparam name="Tx">The type of list data.</typeparam>
-		private async Task<int> PerformQueueCleanupAsync<Tx>(List<Tx> queue, bool isLocked, int queueCleanup)
+		private async Task<int> PerformQueueCleanupAsync<Tx>(Deque<Tx> queue, bool isLocked, int queueCleanup)
 			where Tx : IEntry
 		{
 			var res = queueCleanup;
-			using (isLocked ? default(AsyncLock.Releaser) : await m_asynclock.LockAsync())
+			using (isLocked ? default(AsyncLock.Releaser) : await m_asynclock.LockAsync().ConfigureAwait(false))
 			{
 				if (queue.Count > queueCleanup)
 				{
 					for (var i = queue.Count - 1; i >= 0; i--)
 					{
-						if (queue[i].Offer != null)
-							if (await queue[i].Offer.OfferAsync(this).ConfigureAwait(false))
-								await queue[i].Offer.WithdrawAsync(this).ConfigureAwait(false);
+						var entry = queue[i];
+						if (entry.Offer == null)
+							continue;
+
+						var active = false;
+						Exception offerError = null;
+						try
+						{
+							active = await entry.Offer.OfferAsync(this).ConfigureAwait(false);
+						}
+						catch (Exception ex)
+						{
+							offerError = ex;
+						}
+
+						if (active)
+							await entry.Offer.WithdrawAsync(this).ConfigureAwait(false);
+						else
+						{
+							queue.RemoveAt(i);
+							if (offerError != null)
+								TrySetException(entry, offerError);
 							else
-							{
-								TrySetCancelled(queue[i]);
-								queue.RemoveAt(i);
-							}
+								TrySetCancelled(entry);
+						}
 					}
 
 					// Prevent repeated cleanup requests
@@ -840,30 +905,54 @@ namespace CoCoL
 		/// Helper method for dequeueing write requests after space has been allocated in the writer queue
 		/// </summary>
 		/// <param name="isLocked"><c>True</c> if we are already holding the lock, <c>false</c> otherwise</param>
-		private async Task ProcessWriteQueueBufferAfterReadAsync(bool isLocked)
+		private protected async Task ProcessWriteQueueBufferAfterReadAsync(bool isLocked)
 		{
-			using (isLocked ? default(AsyncLock.Releaser) : await m_asynclock.LockAsync())
+			using (isLocked ? default(AsyncLock.Releaser) : await m_asynclock.LockAsync().ConfigureAwait(false))
 			{
 				// If there is now a buffer slot in the queue, trigger a callback to a waiting item
 				while (m_retireCount < 0 && m_bufferSize > 0 && m_writerQueue.Count >= m_bufferSize)
 				{
 					var nextItem = m_writerQueue[m_bufferSize - 1];
 
-					if (nextItem.Offer == null || await nextItem.Offer.OfferAsync(this).ConfigureAwait(false))
+					// The slot is already a buffered value, so there is nothing to release
+					if (nextItem.Source == null)
+						break;
+
+					Exception offerError = null;
+					var accepted = false;
+					try
 					{
+						accepted =
+							nextItem.Source.Task.Status == TaskStatus.WaitingForActivation
+							&& (nextItem.Offer == null || await nextItem.Offer.OfferAsync(this).ConfigureAwait(false));
+					}
+					catch (Exception ex)
+					{
+						offerError = ex;
+					}
+
+					if (accepted)
+					{
+						// Now that the transaction has completed for the writer, record it as waiting forever
+						m_writerQueue[m_bufferSize - 1] = new WriterEntry(nextItem.Value);
+
 						if (nextItem.Offer != null)
 							await nextItem.Offer.CommitAsync(this).ConfigureAwait(false);
 
 						SetResult(nextItem, true);
 
-						// Now that the transaction has completed for the writer, record it as waiting forever
-						m_writerQueue[m_bufferSize - 1] = new WriterEntry(nextItem.Value);
-
 						// We can have at most one, since we process at most one read
 						break;
 					}
 					else
+					{
+						// The writer has given up, so signal it and try the next in line
 						m_writerQueue.RemoveAt(m_bufferSize - 1);
+						if (offerError != null)
+							TrySetException(nextItem, offerError);
+						else
+							TrySetCancelled(nextItem);
+					}
 				}
 			}
 		}
@@ -892,7 +981,7 @@ namespace CoCoL
 		/// <param name="isLocked"><c>True</c> if we are already holding the lock, <c>false</c> otherwise</param>
 		private async Task RetireAsync(bool immediate, bool isLocked)
 		{
-			using (isLocked ? default(AsyncLock.Releaser) : await m_asynclock.LockAsync())
+			using (isLocked ? default(AsyncLock.Releaser) : await m_asynclock.LockAsync().ConfigureAwait(false))
 			{
 				if (m_isRetired)
 					return;
@@ -924,7 +1013,7 @@ namespace CoCoL
 		/// <param name="asReader"><c>true</c> if joining as a reader, <c>false</c> otherwise</param>
 		public virtual async Task JoinAsync(bool asReader)
 		{
-			using (await m_asynclock.LockAsync())
+			using (await m_asynclock.LockAsync().ConfigureAwait(false))
 			{
 				// Do not allow anyone to join after we retire the channel
 				if (m_isRetired)
@@ -943,7 +1032,7 @@ namespace CoCoL
 		/// <param name="asReader"><c>true</c> if leaving as a reader, <c>false</c> otherwise</param>
 		public virtual async Task LeaveAsync(bool asReader)
 		{
-			using (await m_asynclock.LockAsync())
+			using (await m_asynclock.LockAsync().ConfigureAwait(false))
 			{
 				// If we are already retired, skip this call
 				if (m_isRetired)
@@ -965,12 +1054,12 @@ namespace CoCoL
 		/// Empties the queue if the channel is retired.
 		/// </summary>
 		/// <param name="isLocked"><c>True</c> if we are already holding the lock, <c>false</c> otherwise</param>
-		private async Task EmptyQueueIfRetiredAsync(bool isLocked)
+		private protected async Task EmptyQueueIfRetiredAsync(bool isLocked)
 		{
-			List<ReaderEntry> readers = null;
-			List<WriterEntry> writers = null;
+			Deque<ReaderEntry> readers = null;
+			Deque<WriterEntry> writers = null;
 
-			using (isLocked ? default(AsyncLock.Releaser) : await m_asynclock.LockAsync())
+			using (isLocked ? default(AsyncLock.Releaser) : await m_asynclock.LockAsync().ConfigureAwait(false))
 			{
 				// Countdown as required
 				if (m_retireCount > 0)
@@ -1006,49 +1095,117 @@ namespace CoCoL
 
 
 		/// <summary>
+		/// Makes sure the channel is called back when a pending request expires.
+		/// Must be called while holding the lock.
+		/// </summary>
+		/// <param name="expiresUtc">The UTC time the request expires, or the infinite marker.</param>
+		private void ScheduleExpiration(DateTime expiresUtc)
+		{
+			var ticks = expiresUtc.Ticks;
+			if (ticks == 0)
+				return;
+
+			// A callback that runs at or before the deadline will reschedule as needed,
+			// so one registration is enough no matter how many requests are pending
+			if (m_nextExpiration != 0 && m_nextExpiration <= ticks)
+				return;
+
+			m_nextExpiration = ticks;
+			ExpirationManager.AddExpirationCallback(expiresUtc, () => ExpireItemsAsync(ticks).FireAndForget());
+		}
+
+		/// <summary>
+		/// Makes sure the channel is called back if a pending request is cancelled,
+		/// and that the registration is removed again once the request completes.
+		/// </summary>
+		/// <param name="token">The token to monitor.</param>
+		/// <param name="completion">The task for the pending request.</param>
+		private void RegisterCancellation(CancellationToken token, Task completion)
+		{
+			if (!token.CanBeCanceled)
+				return;
+
+			var registration = token.Register(s_cancelCallback, this);
+
+			// Without this the registration stays on the token for as long as the token source lives
+			completion.ContinueWith(s_unregisterCallback, registration, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+		}
+
+		/// <summary>
 		/// Callback method used to signal timeout on expired items
 		/// </summary>
-		private async Task ExpireItemsAsync()
+		/// <param name="scheduledTicks">The UTC ticks this callback was scheduled for, or a negative value if it was not scheduled by time.</param>
+		private async Task ExpireItemsAsync(long scheduledTicks)
 		{
-			KeyValuePair<int, ReaderEntry>[] expiredReaders;
-			KeyValuePair<int, WriterEntry>[] expiredWriters;
+			List<ReaderEntry> expiredReaders = null;
+			List<WriterEntry> expiredWriters = null;
 
 			// Extract all expired items from their queues
-			using (await m_asynclock.LockAsync())
+			using (await m_asynclock.LockAsync().ConfigureAwait(false))
 			{
+				// If this is the registered callback, there is no longer one pending
+				if (scheduledTicks == m_nextExpiration)
+					m_nextExpiration = 0;
+
 				// If the channel is retired, there is nothing to do here
 				if (m_readerQueue == null || m_writerQueue == null)
 					return;
 
-				var now = DateTime.Now;
-				expiredReaders = m_readerQueue
-					.Zip(Enumerable.Range(0, m_readerQueue.Count), (n, i) => new KeyValuePair<int, ReaderEntry>(i, n))
-					.Where(x => (x.Value.Expires.Ticks != 0 && (x.Value.Expires - now).Ticks <= ExpirationManager.ALLOWED_ADVANCE_EXPIRE_TICKS) || x.Value.IsCancelled)
-					.ToArray();
-				expiredWriters = m_writerQueue
-					.Zip(Enumerable.Range(0, m_writerQueue.Count), (n, i) => new KeyValuePair<int, WriterEntry>(i, n))
-					.Where(x => (x.Value.Expires.Ticks != 0 && (x.Value.Expires - now).Ticks <= ExpirationManager.ALLOWED_ADVANCE_EXPIRE_TICKS) || x.Value.IsCancelled)
-					.ToArray();
+				var now = DateTime.UtcNow.Ticks;
 
-				foreach (var r in expiredReaders.OrderByDescending(x => x.Key))
-					m_readerQueue.RemoveAt(r.Key);
-				foreach (var r in expiredWriters.OrderByDescending(x => x.Key))
-					m_writerQueue.RemoveAt(r.Key);
+				// The earliest expiration among the remaining requests
+				var next = 0L;
+
+				for (var i = m_readerQueue.Count - 1; i >= 0; i--)
+				{
+					var entry = m_readerQueue[i];
+					var expires = entry.Expires.Ticks;
+					if ((expires != 0 && expires - now <= ExpirationManager.ALLOWED_ADVANCE_EXPIRE_TICKS) || entry.IsCancelled)
+					{
+						m_readerQueue.RemoveAt(i);
+						(expiredReaders ?? (expiredReaders = new List<ReaderEntry>())).Add(entry);
+					}
+					else if (expires != 0 && (next == 0 || expires < next))
+						next = expires;
+				}
+
+				for (var i = m_writerQueue.Count - 1; i >= 0; i--)
+				{
+					var entry = m_writerQueue[i];
+					var expires = entry.Expires.Ticks;
+					if ((expires != 0 && expires - now <= ExpirationManager.ALLOWED_ADVANCE_EXPIRE_TICKS) || entry.IsCancelled)
+					{
+						m_writerQueue.RemoveAt(i);
+						(expiredWriters ?? (expiredWriters = new List<WriterEntry>())).Add(entry);
+					}
+					else if (expires != 0 && (next == 0 || expires < next))
+						next = expires;
+				}
+
+				if (next != 0)
+					ScheduleExpiration(new DateTime(next, DateTimeKind.Utc));
 			}
 
-			// Send the notifications
-			foreach (var r in expiredReaders.OrderBy(x => x.Value.Expires))
-				if (r.Value.IsCancelled)
-					TrySetCancelled(r.Value);
-				else
-					TrySetException(r.Value, new TimeoutException());
+			// Send the notifications, in the order the requests were made
+			if (expiredReaders != null)
+			{
+				expiredReaders.Reverse();
+				foreach (var r in expiredReaders.Count == 1 ? (IEnumerable<ReaderEntry>)expiredReaders : expiredReaders.OrderBy(x => x.Expires))
+					if (r.IsCancelled)
+						TrySetCancelled(r);
+					else
+						TrySetException(r, new TimeoutException());
+			}
 
-			// Send the notifications
-			foreach (var w in expiredWriters.OrderBy(x => x.Value.Expires))
-				if (w.Value.IsCancelled)
-					TrySetCancelled(w.Value);
-				else
-					TrySetException(w.Value, new TimeoutException());
+			if (expiredWriters != null)
+			{
+				expiredWriters.Reverse();
+				foreach (var w in expiredWriters.Count == 1 ? (IEnumerable<WriterEntry>)expiredWriters : expiredWriters.OrderBy(x => x.Expires))
+					if (w.IsCancelled)
+						TrySetCancelled(w);
+					else
+						TrySetException(w, new TimeoutException());
+			}
 		}
 
 		#region Task continuation support methods
@@ -1057,7 +1214,7 @@ namespace CoCoL
 		/// </summary>
 		/// <param name="entry">The task to set</param>
 		/// <param name="ex">The exception to set</param>
-		private static void TrySetException(ReaderEntry entry, Exception ex)
+		private protected static void TrySetException(ReaderEntry entry, Exception ex)
 		{
 			if (entry.EnqueueContinuation)
 				ThreadPool.QueueItem(() => entry.Source.TrySetException(ex));
@@ -1070,7 +1227,7 @@ namespace CoCoL
 		/// </summary>
 		/// <param name="entry">The task to set</param>
 		/// <param name="ex">The exception to set</param>
-		private static void TrySetException(WriterEntry entry, Exception ex)
+		private protected static void TrySetException(WriterEntry entry, Exception ex)
 		{
 			if (entry.Source != null)
 			{
@@ -1082,10 +1239,25 @@ namespace CoCoL
 		}
 
 		/// <summary>
+		/// Sets the task to be failed
+		/// </summary>
+		/// <param name="entry">The task to set</param>
+		/// <param name="ex">The exception to set</param>
+		private protected static void TrySetException(IEntry entry, Exception ex)
+		{
+			if (entry is ReaderEntry re)
+				TrySetException(re, ex);
+			else if (entry is WriterEntry we)
+				TrySetException(we, ex);
+			else
+				throw new InvalidOperationException("No such type");
+		}
+
+		/// <summary>
 		/// Tries to set the source to Cancelled
 		/// </summary>
 		/// <param name="entry">The entry to signal</param>
-		private static void TrySetCancelled(IEntry entry)
+		private protected static void TrySetCancelled(IEntry entry)
 		{
 			if (entry is ReaderEntry re)
 				TrySetCancelled(re);
@@ -1099,7 +1271,7 @@ namespace CoCoL
 		/// Tries to set the source to Cancelled
 		/// </summary>
 		/// <param name="entry">The entry to signal</param>
-		private static void TrySetCancelled(ReaderEntry entry)
+		private protected static void TrySetCancelled(ReaderEntry entry)
 		{
 			if (entry.EnqueueContinuation)
 				ThreadPool.QueueItem(() => entry.Source.TrySetCanceled());
@@ -1111,7 +1283,7 @@ namespace CoCoL
 		/// Tries to set the source to Cancelled
 		/// </summary>
 		/// <param name="entry">The entry to signal</param>
-		private static void TrySetCancelled(WriterEntry entry)
+		private protected static void TrySetCancelled(WriterEntry entry)
 		{
 			if (entry.Source != null)
 			{
@@ -1127,7 +1299,7 @@ namespace CoCoL
 		/// </summary>
 		/// <param name="entry">The entry to signal</param>
 		/// <param name="value">The value to signal</param>
-		private static void TrySetResult(WriterEntry entry, bool value)
+		private protected static void TrySetResult(WriterEntry entry, bool value)
 		{
 			if (entry.Source != null)
 			{
@@ -1143,14 +1315,14 @@ namespace CoCoL
 		/// </summary>
 		/// <param name="entry">The entry to signal</param>
 		/// <param name="value">The value to signal</param>
-		private static void SetResult(WriterEntry entry, bool value)
+		private protected static void SetResult(WriterEntry entry, bool value)
 		{
 			if (entry.Source != null)
 			{
 				if (entry.EnqueueContinuation)
-					ThreadPool.QueueItem(() => entry.Source.SetResult(value));
+					ThreadPool.QueueItem(() => entry.Source.TrySetResult(value));
 				else
-					entry.Source.SetResult(value);
+					entry.Source.TrySetResult(value);
 			}
 		}
 
@@ -1159,12 +1331,12 @@ namespace CoCoL
 		/// </summary>
 		/// <param name="entry">The entry to signal</param>
 		/// <param name="value">The value to signal</param>
-		private static void SetResult(ReaderEntry entry, T value)
+		private protected static void SetResult(ReaderEntry entry, T value)
 		{
 			if (entry.EnqueueContinuation)
-				ThreadPool.QueueItem(() => entry.Source.SetResult(value));
+				ThreadPool.QueueItem(() => entry.Source.TrySetResult(value));
 			else
-				entry.Source.SetResult(value);
+				entry.Source.TrySetResult(value);
 		}
 		#endregion
 	}

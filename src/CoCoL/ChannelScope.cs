@@ -37,7 +37,7 @@ namespace CoCoL
 		/// <summary>
 		/// True if this instance is disposed, false otherwise
 		/// </summary>
-		protected bool m_isDisposed = false;
+		protected volatile bool m_isDisposed = false;
 
 		/// <summary>
 		/// The parent scope, or null if this is the root scope
@@ -176,6 +176,9 @@ namespace CoCoL
 
 			lock (__lock)
 			{
+				if (m_isDisposed)
+					throw new ObjectDisposedException(nameof(ChannelScope));
+
 				var res = RecursiveLookup(attribute.Name);
 				if (res != null)
 					return (IChannel<T>)res;
@@ -260,15 +263,14 @@ namespace CoCoL
 				return null;
 
 			IRetireAbleChannel res;
-			if (m_lookup.TryGetValue(name, out res))
-				return res;
 
 			lock (__lock)
 			{
 				var cur = this;
 				while (cur != null)
 				{
-					if (cur.m_lookup.TryGetValue(name, out res))
+					// A disposed scope has no channels, but its parents may still be live
+					if (cur.m_lookup != null && cur.m_lookup.TryGetValue(name, out res))
 						return res;
 
 					if (cur.Isolated)
@@ -315,56 +317,51 @@ namespace CoCoL
 				if (this == Root)
 					throw new InvalidOperationException("Cannot dispose the root scope");
 
-				if (Current == this)
-				{
-					Current = this.ParentScope;
+				if (m_isDisposed)
+					return;
 
-					// Disposal can be non-deterministic, so we walk the chain
-					while (Current.m_isDisposed)
-						Current = Current.ParentScope;
-				}
+				var isCurrent = local_state.Value == this;
 
 				// We do not de-register or de-allocate as the scope might still be used
 				__scopes.Remove(this.m_instancekey);
 				m_lookup = null;
 				m_isDisposed = true;
+
+				// Reading the current scope walks the chain to the closest live scope
+				if (isCurrent)
+					Current = Current;
 			}
 		}
 
 		#endregion
 
 		/// <summary>
-		/// The scope data, using AsyncLocal
+		/// The scope for the current logical call context
 		/// </summary>
-		private static System.Threading.AsyncLocal<string> local_state = new System.Threading.AsyncLocal<string>();
+		private static readonly System.Threading.AsyncLocal<ChannelScope> local_state = new System.Threading.AsyncLocal<ChannelScope>();
 
 		/// <summary>
-		/// Gets the current channel scope.
+		/// Gets the current channel scope
 		/// </summary>
 		/// <value>The current scope.</value>
 		public static ChannelScope Current
 		{
 			get
 			{
-				lock (__lock)
-				{
-					var cur = local_state?.Value;
-					if (cur == null)
-						return Current = Root;
-					else
-					{
-						ChannelScope sc;
-						if (!__scopes.TryGetValue(cur, out sc))
-							throw new InvalidOperationException(string.Format("Unable to find scope in lookup table, this may be caused by attempting to transport call contexts between AppDomains (eg. with remoting calls)"));
+				var cur = local_state.Value;
+				if (cur == null)
+					return Root;
 
-						return sc;
-					}
-				}
+				// Disposal can be non-deterministic, and a call context can outlive
+				// the scope it was started in, so we walk the chain to a live scope
+				while (cur.m_isDisposed && cur.ParentScope != null)
+					cur = cur.ParentScope;
+
+				return cur;
 			}
 			private set
 			{
-				lock (__lock)
-					local_state.Value = value.m_instancekey;
+				local_state.Value = value;
 			}
 		}
 	}

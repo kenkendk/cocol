@@ -55,11 +55,34 @@ namespace CoCoL
 		/// collector can reclaim the memory that the <see cref="CoCoL.ChannelEndBase"/> was occupying.</remarks>
 		public void Dispose(bool disposing)
 		{
-			if (!disposing)
+			if (disposing)
+			{
+				// The channel is left here, so the finalizer has nothing to do
 				GC.SuppressFinalize(this);
-			
-			if (m_target != null)
-				LeaveAsync().WaitForTaskOrThrow();
+
+				if (m_target != null)
+					LeaveAsync().WaitForTaskOrThrow();
+			}
+			else
+			{
+				// The finalizer thread must never block or throw,
+				// so the channel is left without waiting for the result
+				try
+				{
+					if (m_target != null)
+						LeaveAsync().ContinueWith(
+							t => { _ = t.Exception; },
+							CancellationToken.None,
+							TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+							TaskScheduler.Default
+						);
+				}
+				catch
+				{
+					// Nothing can be done about failures during finalization
+				}
+			}
+
 			m_target = null;
 		}
 
@@ -112,10 +135,10 @@ namespace CoCoL
 			if (tg == null)
 				throw new ObjectDisposedException(this.GetType().FullName);
 
-			if (tg is IJoinAbleChannel && !(await tg.IsRetiredAsync))
+			if (tg is IJoinAbleChannel && !(await tg.IsRetiredAsync.ConfigureAwait(false)))
 			{
 				if (System.Threading.Interlocked.Exchange(ref m_hasLeft, 0) == 1)
-					await ((IJoinAbleChannel)tg).JoinAsync(m_isReader);
+					await ((IJoinAbleChannel)tg).JoinAsync(m_isReader).ConfigureAwait(false);
 			}
 		}
 
@@ -128,10 +151,10 @@ namespace CoCoL
 			if (tg == null)
 				throw new ObjectDisposedException(this.GetType().FullName);
 
-			if (tg is IJoinAbleChannel && !(await tg.IsRetiredAsync))
+			if (tg is IJoinAbleChannel && !(await tg.IsRetiredAsync.ConfigureAwait(false)))
 			{
 				if (System.Threading.Interlocked.Exchange(ref m_hasLeft, 1) == 0)
-					await ((IJoinAbleChannel)tg).LeaveAsync(m_isReader);
+					await ((IJoinAbleChannel)tg).LeaveAsync(m_isReader).ConfigureAwait(false);
 			}
 		}
 		#endregion

@@ -50,12 +50,21 @@ namespace CoCoL
 	public class SystemThreadPoolWrapper : IThreadPool
 	{
 		/// <summary>
+		/// The callback that invokes an action passed as the state
+		/// </summary>
+		private static readonly System.Threading.WaitCallback s_invokeAction = state => ((Action)state)();
+
+		/// <summary>
 		/// Puts an item into the work queue
 		/// </summary>
 		/// <param name="a">The work item.</param>
 		public void QueueItem(Action a)
 		{
-			System.Threading.ThreadPool.QueueUserWorkItem((x) => a());
+			if (a == null)
+				throw new ArgumentNullException(nameof(a));
+
+			// Passing the action as state avoids allocating a closure for each item
+			System.Threading.ThreadPool.QueueUserWorkItem(s_invokeAction, a);
 		}
 
 		/// <summary>
@@ -241,8 +250,8 @@ namespace CoCoL
 			if (waittime == default(TimeSpan))
 				throw new InvalidOperationException(string.Format("Thread pool was not completed, there are {0} instances running", m_instances));
 
-			var endttime = DateTime.Now + waittime;
-			while (DateTime.Now < endttime)
+			var endttime = DateTime.UtcNow + waittime;
+			while (DateTime.UtcNow < endttime)
 			{
 				await Task.Delay(100).ConfigureAwait(false);
 				lock (m_lock)

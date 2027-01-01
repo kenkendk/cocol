@@ -37,7 +37,7 @@ namespace CoCoL
 		/// <summary>
 		/// True if this instance is disposed, false otherwise
 		/// </summary>
-		protected bool m_isDisposed = false;
+		protected volatile bool m_isDisposed = false;
 
 		/// <summary>
 		/// The key for this instance
@@ -53,7 +53,7 @@ namespace CoCoL
 		/// <summary>
 		/// A flag indicating if the currently active thread pool is a limiting thread pool
 		/// </summary>
-		public bool IsLimitingPool => m_threadPool is ILimitingThreadPool;
+		public bool IsLimitingPool { get; private set; }
 
 		/// <summary>
 		/// Static initializer to control the creation order
@@ -86,6 +86,7 @@ namespace CoCoL
 
 			ParentScope = parent;
 			m_threadPool = threadPool;
+			IsLimitingPool = threadPool is ILimitingThreadPool;
 			lock (__lock)
 				__scopes[m_instancekey] = this;
 			Current = this;
@@ -151,56 +152,51 @@ namespace CoCoL
 				if (this == Root)
 					throw new InvalidOperationException("Cannot dispose the root scope");
 
-				if (Current == this)
-				{
-					Current = this.ParentScope;
+				if (m_isDisposed)
+					return;
 
-					// Disposal can be non-deterministic, so we walk the chain
-					while (Current.m_isDisposed)
-						Current = Current.ParentScope;
-				}
+				var isCurrent = local_state.Value == this;
+
 				__scopes.Remove(this.m_instancekey);
 				m_isDisposed = true;
-				m_threadPool = null;
+
+				// Reading the current scope walks the chain to the closest live scope
+				if (isCurrent)
+					Current = Current;
 			}
 		}
 
 		#endregion
 
 		/// <summary>
-		/// The scope data, using AsyncLocal
+		/// The scope for the current logical call context
 		/// </summary>
-		private static System.Threading.AsyncLocal<string> local_state = new System.Threading.AsyncLocal<string>();
+		private static readonly System.Threading.AsyncLocal<ExecutionScope> local_state = new System.Threading.AsyncLocal<ExecutionScope>();
 
 		/// <summary>
-		/// Gets the current execution scope.
+		/// Gets the current execution scope
 		/// </summary>
 		/// <value>The current scope.</value>
 		public static ExecutionScope Current
 		{
 			get
 			{
-				lock (__lock)
-				{
-					var cur = local_state?.Value;
-					if (cur == null)
-						return Current = Root;
-					else
-					{
-						ExecutionScope sc;
-						if (!__scopes.TryGetValue(cur, out sc))
-							throw new InvalidOperationException(string.Format("Unable to find scope in lookup table, this may be caused by attempting to transport call contexts between AppDomains (eg. with remoting calls)"));
+				// This is read for every channel operation, so it must not take a lock
+				var cur = local_state.Value;
+				if (cur == null)
+					return Root;
 
-						return sc;
-					}
-				}
+				// Disposal can be non-deterministic, and a call context can outlive
+				// the scope it was started in, so we walk the chain to a live scope
+				while (cur.m_isDisposed && cur.ParentScope != null)
+					cur = cur.ParentScope;
+
+				return cur;
 			}
 			private set
 			{
-				lock (__lock)
-					local_state.Value = value.m_instancekey;
+				local_state.Value = value;
 			}
 		}
 	}
 }
-

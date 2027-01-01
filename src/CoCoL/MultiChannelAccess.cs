@@ -469,10 +469,11 @@ namespace CoCoL
 			// but using the type version is faster as there are no reflection
 			// or boxing/typecasting required 
 
-			var tcs = new TaskCompletionSource<MultisetRequest<T>>();
+			// The continuations must not run inline, as the source can be signalled from inside a channel
+			var tcs = new TaskCompletionSource<MultisetRequest<T>>(TaskCreationOptions.RunContinuationsAsynchronously);
 
 			// We only accept the first offer
-            var offer = new SingleOffer<MultisetRequest<T>>(tcs, timeout == Timeout.Infinite ? Timeout.InfiniteDateTime : DateTime.Now + timeout, cancelToken);
+            var offer = new SingleOffer<MultisetRequest<T>>(tcs, Timeout.GetUtcExpiration(timeout), cancelToken);
 			offer.SetCommitCallback(callback);
 
 			switch (priority)
@@ -487,16 +488,16 @@ namespace CoCoL
 					break;
 			}
 
-			// Keep a map of awaitable items
+			// Keep a list of awaitable items
 			// and register the intent to read from a channel in order
-			var tasks = new Dictionary<Task, MultisetRequest<T>>();
+			var tasks = new List<KeyValuePair<Task, MultisetRequest<T>>>();
 			foreach (var c in requests)
 			{
 				// Timeout is handled by offer instance
 				if (c.IsRead)
-					tasks[c.ReadChannel.ReadAsync(offer)] = c;
+					tasks.Add(new KeyValuePair<Task, MultisetRequest<T>>(c.ReadChannel.ReadAsync(offer), c));
 				else
-					tasks[c.WriteChannel.WriteAsync(c.Value, offer)] = c;
+					tasks.Add(new KeyValuePair<Task, MultisetRequest<T>>(c.WriteChannel.WriteAsync(c.Value, offer), c));
 
 				// Fast exit to avoid littering the channels if we are done
 				if (offer.IsTaken)
@@ -511,44 +512,39 @@ namespace CoCoL
 				return tcs.Task;
 			}
 
-			tasks.Keys.WhenAnyNonCancelled().ContinueWith(item => Task.Run(() =>
+			// Every request is monitored, as a failure on one channel can be superseded
+			// by another channel that is in the middle of completing the operation
+			var remaining = tasks.Count;
+			foreach (var entry in tasks)
+			{
+				var orig = entry.Value;
+				entry.Key.ContinueWith(n =>
 				{
-					if (item.IsCanceled)
+					if (n.IsCanceled)
 					{
-						tcs.TrySetCanceled();
-						return;
+						// The request was declined, if that goes for all of them, the operation is cancelled
+						if (Interlocked.Decrement(ref remaining) == 0)
+							tcs.TrySetCanceled();
 					}
-					else if (item.IsFaulted)
+					else if (n.IsFaulted)
 					{
-						tcs.TrySetException(item.Exception);
-						return;
+						// Unwrap aggregate exceptions
+						Exception ex = n.Exception;
+						if (n.Exception.Flatten().InnerExceptions.Count == 1)
+							ex = n.Exception.InnerException;
+
+						// The failure only counts if no channel has completed the operation
+						offer.TryFail(() => tcs.TrySetException(ex));
 					}
-
-					var n = item.Result;
-
-					if (offer.AtomicIsFirst())
+					else if (offer.AtomicIsFirst())
 					{
-						// Figure out which item was found
-						if (n.IsCanceled)
-							tcs.SetCanceled();
-						else if (n.IsFaulted)
-						{
-							// Unwrap aggregate exceptions
-							if (n.Exception is AggregateException && (n.Exception as AggregateException).Flatten().InnerExceptions.Count == 1)
-								tcs.SetException(n.Exception.InnerException);
-							else
-								tcs.SetException(n.Exception);
-						}
+						if (orig.IsRead)
+							tcs.TrySetResult(new MultisetRequest<T>(((Task<T>)n).Result, orig.ReadChannel, null, true));
 						else
-						{
-							var orig = tasks[n];
-							if (orig.IsRead)
-								tcs.SetResult(new MultisetRequest<T>(((Task<T>)n).Result, orig.ReadChannel, null, true));
-							else
-								tcs.SetResult(new MultisetRequest<T>(default(T), null, orig.WriteChannel, false));
-						}
+							tcs.TrySetResult(new MultisetRequest<T>(default(T), null, orig.WriteChannel, false));
 					}
-				}));
+				}, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+			}
 
 			return tcs.Task;
 		}

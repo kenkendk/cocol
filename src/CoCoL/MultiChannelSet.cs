@@ -38,12 +38,18 @@ namespace CoCoL
 		private readonly Dictionary<object, int> m_channelLookup;
 
 		/// <summary>
+		/// The lock protecting the order, as channels can complete on any thread
+		/// </summary>
+		private readonly object m_lock = new object();
+
+		/// <summary>
 		/// Initializes a new instance of the <see cref="CoCoL.SortedChannelList&lt;T&gt;"/> class.
 		/// </summary>
 		/// <param name="channels">The channels to keep sorted</param>
 		public SortedChannelList(T[] channels)
 		{
-			m_channels = channels;
+			// The order is changed by this instance, so the caller's array is left alone
+			m_channels = (T[])channels.Clone();
 			m_usageCounts = new long[m_channels.Length];
 			m_split = m_channels.Length;
 			m_channelLookup = new Dictionary<object, int>(m_channels.Length);
@@ -57,7 +63,20 @@ namespace CoCoL
 		/// <param name="item">The channel that was used</param>
 		public void NotifyUsed(object item)
 		{
-			var ix = m_channelLookup[item];
+			lock (m_lock)
+				NotifyUsedInner(item);
+		}
+
+		/// <summary>
+		/// Updates the order after an item was used. Must be called while holding the lock.
+		/// </summary>
+		/// <param name="item">The item that was used.</param>
+		private void NotifyUsedInner(object item)
+		{
+			// Items that are not part of the set do not influence the order
+			if (item == null || !m_channelLookup.TryGetValue(item, out var ix))
+				return;
+
 			m_usageCounts[ix]++;
 			m_totalUsage++;
 
@@ -121,7 +140,13 @@ namespace CoCoL
 		/// <value>The channels.</value>
 		public T[] Channels
 		{
-			get { return m_channels; }
+			get
+			{
+				// The order is changed whenever a channel is used,
+				// so the caller needs a stable copy to work with
+				lock (m_lock)
+					return (T[])m_channels.Clone();
+			}
 		}
 	}
 
@@ -201,12 +226,7 @@ namespace CoCoL
 		public Task<MultisetResult<T>> ReadFromAnyAsync(TimeSpan timeout)
 		{
 			if (m_priority == MultiChannelPriority.Fair)
-				return MultiChannelAccess.ReadFromAnyAsync(
-					m_sortedChannels.NotifyUsed,
-					m_sortedChannels.Channels, 
-					timeout,
-					MultiChannelPriority.First
-				);
+				return ReadFromAnyFairAsync(timeout);
 			else
 				return MultiChannelAccess.ReadFromAnyAsync(
 					null,
@@ -217,6 +237,26 @@ namespace CoCoL
 		}
 
 		/// <summary>
+		/// Reads from the least used channel that has data, and records the use.
+		/// The use is recorded with the channel instance from the set,
+		/// so it also works when the set contains wrapped channels.
+		/// </summary>
+		/// <param name="timeout">The maximum time to wait for a result.</param>
+		/// <returns>The value read and the channel it was read from.</returns>
+		private async Task<MultisetResult<T>> ReadFromAnyFairAsync(TimeSpan timeout)
+		{
+			var res = await MultiChannelAccess.ReadFromAnyAsync(
+				null,
+				m_sortedChannels.Channels,
+				timeout,
+				MultiChannelPriority.First
+			).ConfigureAwait(false);
+
+			m_sortedChannels.NotifyUsed(res.Channel);
+			return res;
+		}
+
+		/// <summary>
 		/// Retires all channels in the set
 		/// </summary>
 		/// <param name="immediate">Retires the channel without processing the queue, which may cause lost messages</param>
@@ -224,7 +264,7 @@ namespace CoCoL
 		public async Task RetireAsync(bool immediate = false)
 		{
 			foreach (var c in m_channels)
-				await c.RetireAsync(immediate);
+				await c.RetireAsync(immediate).ConfigureAwait(false);
 		}
 
 		/// <summary>
@@ -315,13 +355,7 @@ namespace CoCoL
 		public Task<IWriteChannel<T>> WriteToAnyAsync(T value, TimeSpan timeout)
 		{
 			if (m_priority == MultiChannelPriority.Fair)
-				return MultiChannelAccess.WriteToAnyAsync(
-					m_sortedChannels.NotifyUsed,
-					value, 
-					m_sortedChannels.Channels, 
-					timeout,
-					MultiChannelPriority.First
-				);
+				return WriteToAnyFairAsync(value, timeout);
 			else
 				return MultiChannelAccess.WriteToAnyAsync(
 					null,
@@ -333,6 +367,28 @@ namespace CoCoL
 		}
 
 		/// <summary>
+		/// Writes to the least used channel that is ready, and records the use.
+		/// The use is recorded with the channel instance from the set,
+		/// so it also works when the set contains wrapped channels.
+		/// </summary>
+		/// <param name="value">The value to write.</param>
+		/// <param name="timeout">The maximum time to wait for a result.</param>
+		/// <returns>The channel written to.</returns>
+		private async Task<IWriteChannel<T>> WriteToAnyFairAsync(T value, TimeSpan timeout)
+		{
+			var res = await MultiChannelAccess.WriteToAnyAsync(
+				null,
+				value,
+				m_sortedChannels.Channels,
+				timeout,
+				MultiChannelPriority.First
+			).ConfigureAwait(false);
+
+			m_sortedChannels.NotifyUsed(res);
+			return res;
+		}
+
+		/// <summary>
 		/// Retires all channels in the set
 		/// </summary>
 		/// <param name="immediate">Retires the channel without processing the queue, which may cause lost messages</param>
@@ -340,7 +396,7 @@ namespace CoCoL
 		public async Task RetireAsync(bool immediate = false)
 		{
 			foreach (var c in m_channels)
-				await c.RetireAsync(immediate);
+				await c.RetireAsync(immediate).ConfigureAwait(false);
 		}
 
 		/// <summary>

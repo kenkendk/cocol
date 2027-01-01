@@ -99,7 +99,13 @@ namespace CoCoL
 		public static Task<Task> WhenAnyNonCancelled(this IEnumerable<Task> items, TaskCompletionSource<Task> source = null)
 		{
 			var tcs = source ?? new TaskCompletionSource<Task>();
-			var lst = items is List<Task> ? (List<Task>)items : items.ToList();
+			// The list is modified below, so only the list from a recursive call is reused
+			var lst = source != null && items is List<Task> ? (List<Task>)items : items.ToList();
+			if (lst.Count == 0)
+			{
+				tcs.TrySetCanceled();
+				return tcs.Task;
+			}
 
 			Task.WhenAny(lst).ContinueWith(x =>
 			{
@@ -121,7 +127,7 @@ namespace CoCoL
 							WhenAnyNonCancelled(lst, tcs);
 					}
 				}
-			});
+			}, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
 
 			return tcs.Task;
 		}
@@ -259,34 +265,22 @@ namespace CoCoL
 		/// <param name="cancelToken">The cancellation token</param>
 		/// <typeparam name="T">The channel data type parameter.</typeparam>
 		/// <returns>True if the write succeeded, false otherwise</returns>
-		public static Task<bool> TryWriteAsync<T>(this IWriteChannel<T> self, T value, TimeSpan waittime, CancellationToken cancelToken)
+		public static async Task<bool> TryWriteAsync<T>(this IWriteChannel<T> self, T value, TimeSpan waittime, CancellationToken cancelToken)
 		{
-			return self.WriteAsync(value, new TimeoutOffer(waittime, cancelToken)).ContinueWith(x =>
+			try
 			{
-				if (x.IsFaulted || x.IsCanceled)
-				{
-					Exception ex = x.Exception;
-					if (ex is AggregateException aex && aex.InnerExceptions.Count == 1)
-						ex = aex.InnerExceptions[0];
-
-					// Check if it's the token that requested the cancellation
-					if (x.IsCanceled && cancelToken.IsCancellationRequested)
-						throw new TaskCanceledException();
-					// Otherwise, it's the timeout, which is caught by the null in the switch
-
-					return ex switch
-					{
-						// Consume timeout exceptions
-						TimeoutException _ => false,
-						// Exception is null, and the token hasn't requested the cancellation, so it must be from the two-phase commit when it captured the timeout.
-						null => false,
-						// Throw any remaining exceptions
-						_ => throw ex,
-					};
-				}
-
-				return x.IsCompleted;
-			});
+				await self.WriteAsync(value, new TimeoutOffer(waittime, cancelToken)).ConfigureAwait(false);
+				return true;
+			}
+			catch (TimeoutException)
+			{
+				return false;
+			}
+			catch (OperationCanceledException) when (!cancelToken.IsCancellationRequested)
+			{
+				// The token has not requested the cancellation, so it is the two-phase commit that captured the timeout
+				return false;
+			}
 		}
 
 		/// <summary>
@@ -331,34 +325,21 @@ namespace CoCoL
 		/// <param name="cancelToken">The cancellation token</param>
 		/// <typeparam name="T">The channel data type parameter.</typeparam>
 		/// <returns>True if the read succeeded, false otherwise</returns>
-		public static Task<KeyValuePair<bool, T>> TryReadAsync<T>(this IReadChannel<T> self, TimeSpan timeout, CancellationToken cancelToken)
+		public static async Task<KeyValuePair<bool, T>> TryReadAsync<T>(this IReadChannel<T> self, TimeSpan timeout, CancellationToken cancelToken)
 		{
-			return self.ReadAsync(new TimeoutOffer(timeout, cancelToken)).ContinueWith(x =>
+			try
 			{
-				if (x.IsFaulted || x.IsCanceled)
-				{
-					Exception ex = x.Exception;
-					if (ex is AggregateException aex && aex.InnerExceptions.Count == 1)
-						ex = aex.InnerExceptions[0];
-
-					// Check if it's the token that requested the cancellation
-					if (x.IsCanceled && cancelToken.IsCancellationRequested)
-						throw new TaskCanceledException();
-					// Otherwise, it's the timeout, which is caught by the null in the switch
-
-					return ex switch
-					{
-						// Consume timeout exceptions
-						TimeoutException _ => new KeyValuePair<bool, T>(false, default),
-						// Exception is null so it must be canceled, and the token hasn't requested the cancellation, so it must be from the two-phase commit when it captured the timeout.
-						null => new KeyValuePair<bool, T>(false, default),
-						// Throw any remaining exceptions
-						_ => throw ex,
-					};
-				}
-
-				return new KeyValuePair<bool, T>(true, x.Result);
-			});
+				return new KeyValuePair<bool, T>(true, await self.ReadAsync(new TimeoutOffer(timeout, cancelToken)).ConfigureAwait(false));
+			}
+			catch (TimeoutException)
+			{
+				return new KeyValuePair<bool, T>(false, default(T));
+			}
+			catch (OperationCanceledException) when (!cancelToken.IsCancellationRequested)
+			{
+				// The token has not requested the cancellation, so it is the two-phase commit that captured the timeout
+				return new KeyValuePair<bool, T>(false, default(T));
+			}
 		}
 
 		/// <summary>
@@ -761,13 +742,13 @@ namespace CoCoL
 
 			if (res.IsFaulted || res.IsCanceled)
 			{
-				channel = res.Result;
-				return true;
+				channel = null;
+				return false;
 			}
 			else
 			{
-				channel = null;
-				return false;
+				channel = res.Result;
+				return true;
 			}
 		}
 

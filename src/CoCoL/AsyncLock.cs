@@ -52,7 +52,8 @@ namespace CoCoL
 				} 
 				else 
 				{ 
-					var waiter = new TaskCompletionSource<bool>();
+					// The waiter must never continue inline on the thread releasing the semaphore
+					var waiter = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 					m_waiters.Enqueue(waiter); 
 					return waiter.Task; 
 				} 
@@ -73,7 +74,7 @@ namespace CoCoL
 					++m_currentCount; 
 			} 
 			if (result != null)
-				Task.Run(() => result.SetResult(true));
+				result.SetResult(true);
 		}
 	}
 

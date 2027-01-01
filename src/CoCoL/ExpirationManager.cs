@@ -32,14 +32,38 @@ namespace CoCoL
 		private static readonly ExpirationManagerImpl _ex = new ExpirationManagerImpl();
 
 		/// <summary>
+		/// The longest time a single timer is allowed to wait, longer waits are re-armed
+		/// </summary>
+		private static readonly long MAX_TIMER_WAIT = TimeSpan.FromDays(1).Ticks;
+
+		/// <summary>
 		/// Registers a method for callback
 		/// </summary>
 		/// <param name="expires">The time when the expiration occurs</param>
 		/// <param name="callback">The method to call on expiration</param>
-		public static void AddExpirationCallback(DateTime expires, Action callback) 
-		{ 
-			_ex.AddExpirationCallbackImpl(expires, callback); 
+		public static void AddExpirationCallback(DateTime expires, Action callback)
+		{
+			if (callback == null)
+				throw new ArgumentNullException(nameof(callback));
+
+			_ex.AddExpirationCallbackImpl(Timeout.ToUtc(expires), callback);
 		}
+
+		/// <summary>
+		/// Removes a callback that has not yet been invoked
+		/// </summary>
+		/// <param name="expires">The time the callback was registered for</param>
+		/// <param name="callback">The callback to remove</param>
+		/// <returns><c>true</c> if the callback was removed, <c>false</c> otherwise</returns>
+		internal static bool RemoveExpirationCallback(DateTime expires, Action callback)
+		{
+			return _ex.RemoveExpirationCallbackImpl(Timeout.ToUtc(expires), callback);
+		}
+
+		/// <summary>
+		/// Gets the number of distinct expiration times with pending callbacks
+		/// </summary>
+		internal static int PendingExpirationCount => _ex.PendingCount;
 
 		/// <summary>
 		/// Implementation of an expiration manager
@@ -51,11 +75,11 @@ namespace CoCoL
 			/// </summary>
 			private readonly object m_lock = new object();
 			/// <summary>
-			/// The time at which the timer should trigger next
+			/// The UTC time at which the timer should trigger next
 			/// </summary>
-			private DateTime m_nextInvoke = DateTime.Now + TimeSpan.FromDays(30);
+			private DateTime m_nextInvoke;
 			/// <summary>
-			/// The table of registered callbacks for timeouts
+			/// The table of registered callbacks for timeouts, keyed by UTC time
 			/// </summary>
 			private readonly CoCoL.SortedList<DateTime, List<Action>> m_expiryTable = new CoCoL.SortedList<DateTime, List<Action>>();
 			/// <summary>
@@ -63,119 +87,180 @@ namespace CoCoL
 			/// </summary>
 			private CancellationTokenSource m_timerToken;
 			/// <summary>
-			/// The task that represents the running timer
+			/// The task that represents the running timer, or null if no timer is active
 			/// </summary>
 			private Task m_timerTask;
 
-            /// <summary>
-            /// Registers a method for callback
-            /// </summary>
-            /// <param name="expires">The time when the expiration occurs</param>
-            /// <param name="callback">The method to call on expiration</param>
-            public void AddExpirationCallbackImpl(DateTime expires, Action callback)
+			/// <summary>
+			/// Gets the number of distinct expiration times with pending callbacks
+			/// </summary>
+			public int PendingCount
 			{
-				lock (m_lock)
+				get
 				{
-					var empty = m_expiryTable.Count == 0;
-
-                    if (!m_expiryTable.TryGetValue(expires, out var prev))
-                    {
-                        prev = new List<Action>(1);
-                        m_expiryTable.Add(expires, prev);
-                    }
-                    prev.Add(callback);
-
-					if (expires < m_nextInvoke || empty)
-						RescheduleTimer(expires);
+					lock (m_lock)
+						return m_expiryTable.Count;
 				}
 			}
 
-            /// <summary>
-            /// Disposes all resources allocated
-            /// </summary>
-            public void Dispose()
-            {
-                m_timerToken?.Dispose();
-            }
-
-            /// <summary>
-            /// Reschedules the timer.
-            /// </summary>
-            /// <param name="next">The time when the next tick should occur</param>
-            private void RescheduleTimer(DateTime next)
+			/// <summary>
+			/// Registers a method for callback
+			/// </summary>
+			/// <param name="expires">The UTC time when the expiration occurs</param>
+			/// <param name="callback">The method to call on expiration</param>
+			public void AddExpirationCallbackImpl(DateTime expires, Action callback)
 			{
+				List<Action> expired = null;
+
 				lock (m_lock)
 				{
-					m_nextInvoke = next;
-
-					var duration = (m_nextInvoke - DateTime.Now).Ticks;
-					if (duration <= 0)
-						RunTimer(null);
-					else
+					if (!m_expiryTable.TryGetValue(expires, out var prev))
 					{
-                        if (m_timerToken != null && !m_timerToken.IsCancellationRequested)
-                        {
-                            m_timerToken.Cancel();
-                            m_timerToken.Dispose();
-                        }
+						prev = new List<Action>(1);
+						m_expiryTable.Add(expires, prev);
+					}
+					prev.Add(callback);
 
-                        m_timerToken = new CancellationTokenSource();
-                        m_timerTask = Task.Delay(TimeSpan.FromTicks(Math.Max(duration, MIN_ALLOWED_WAIT)), m_timerToken.Token);
-                        m_timerTask.ContinueWith(RunTimer, TaskContinuationOptions.ExecuteSynchronously | TaskContinuationOptions.OnlyOnRanToCompletion);
+					// If there is no timer, or the timer fires too late, set up a new one
+					if (m_timerTask == null || expires < m_nextInvoke)
+					{
+						StopTimer();
+						expired = CollectExpiredAndStartTimer();
 					}
 				}
+
+				Dispatch(expired);
 			}
 
+			/// <summary>
+			/// Removes a callback that has not yet been invoked
+			/// </summary>
+			/// <param name="expires">The UTC time the callback was registered for</param>
+			/// <param name="callback">The callback to remove</param>
+			/// <returns><c>true</c> if the callback was removed, <c>false</c> otherwise</returns>
+			public bool RemoveExpirationCallbackImpl(DateTime expires, Action callback)
+			{
+				lock (m_lock)
+				{
+					if (!m_expiryTable.TryGetValue(expires, out var list))
+						return false;
+
+					if (!list.Remove(callback))
+						return false;
+
+					// The timer is left running, it will find nothing to do and re-arm itself
+					if (list.Count == 0)
+						m_expiryTable.Remove(expires);
+
+					return true;
+				}
+			}
+
+			/// <summary>
+			/// Disposes all resources allocated
+			/// </summary>
+			public void Dispose()
+			{
+				lock (m_lock)
+					StopTimer();
+			}
+
+			/// <summary>
+			/// Stops the current timer, if any. Must be called while holding the lock.
+			/// </summary>
+			private void StopTimer()
+			{
+				if (m_timerToken != null)
+				{
+					m_timerToken.Cancel();
+					m_timerToken.Dispose();
+					m_timerToken = null;
+				}
+
+				m_timerTask = null;
+			}
+
+			/// <summary>
+			/// Removes all expired entries from the table and starts a timer for the next entry.
+			/// Must be called while holding the lock, and with no timer active.
+			/// </summary>
+			/// <returns>The callbacks that have expired, or null if there are none</returns>
+			private List<Action> CollectExpiredAndStartTimer()
+			{
+				List<Action> expired = null;
+				var now = DateTime.UtcNow;
+
+				while (m_expiryTable.Count > 0)
+				{
+					var e = m_expiryTable.First;
+
+					// If ALLOWED_ADVANCE_EXPIRE_TICKS == 0, there can be a few
+					// extra timer invocations, as it is repeatedly rescheduled
+					if ((e.Key - now).Ticks >= ALLOWED_ADVANCE_EXPIRE_TICKS)
+					{
+						m_nextInvoke = e.Key;
+
+						var duration = Math.Min(MAX_TIMER_WAIT, Math.Max((e.Key - now).Ticks, Math.Max(1, MIN_ALLOWED_WAIT)));
+						m_timerToken = new CancellationTokenSource();
+						m_timerTask = Task.Delay(TimeSpan.FromTicks(duration), m_timerToken.Token);
+						m_timerTask.ContinueWith(RunTimer, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously | TaskContinuationOptions.OnlyOnRanToCompletion, TaskScheduler.Default);
+						break;
+					}
+
+					m_expiryTable.RemoveAt(0);
+					if (expired == null)
+						expired = e.Value;
+					else
+						expired.AddRange(e.Value);
+				}
+
+				return expired;
+			}
 
 			/// <summary>
 			/// Callback method for handling a timer event
 			/// </summary>
-			/// <param name="task">Unused parameter for matching the callback signature</param>
+			/// <param name="task">The timer task that completed</param>
 			private void RunTimer(Task task)
 			{
-				var expires = new List<Action>();
+				List<Action> expired;
 
 				lock (m_lock)
 				{
-					// Advoid races with multiple invokes
+					// Avoid races with a timer that has been replaced
 					if (m_timerTask != task)
 						return;
 
-					m_timerTask = null;
-					if (m_timerToken != null)
-					{
-						m_timerToken.Dispose();
-						m_timerToken = null;
-					}
-
-					var now = DateTime.Now;
-					var next = new DateTime(0);
-
-					while (m_expiryTable.Count > 0)
-					{
-						var e = m_expiryTable.First;
-
-						// If ALLOWED_ADVANCE_EXPIRE_TICKS == 0, there can be a few
-						// extra calls to RunTimer(), as it is repeatedly
-						// rescheduled
-						if ((e.Key - now).Ticks >= ALLOWED_ADVANCE_EXPIRE_TICKS)
-						{
-							next = e.Key;
-							break;
-						}
-
-						m_expiryTable.RemoveAt(0);
-						expires.AddRange(e.Value);
-					}
-
-					if (m_expiryTable.Count != 0 && now.Ticks != 0)
-						RescheduleTimer(next);
+					StopTimer();
+					expired = CollectExpiredAndStartTimer();
 				}
 
-				foreach (var x in expires)
-					ThreadPool.QueueItem(x);
+				Dispatch(expired);
+			}
+
+			/// <summary>
+			/// Invokes the expired callbacks on the thread pool
+			/// </summary>
+			/// <param name="expired">The callbacks to invoke</param>
+			private static void Dispatch(List<Action> expired)
+			{
+				if (expired == null)
+					return;
+
+				foreach (var x in expired)
+				{
+					try
+					{
+						ThreadPool.QueueItem(x);
+					}
+					catch
+					{
+						// The current execution scope is shut down or unusable,
+						// but the timeout still needs to be delivered
+						ThreadPool.DEFAULT_THREADPOOL.QueueItem(x);
+					}
+				}
 			}
 		}
 	}
 }
-

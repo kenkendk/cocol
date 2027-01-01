@@ -376,10 +376,11 @@ namespace CoCoL
 		/// <param name="priority">The priority used to select a channel, if multiple channels have a value that can be read.</param>
 		public static Task<IMultisetRequestUntyped> ReadOrWriteAnyAsync(Action<object> callback, IEnumerable<IMultisetRequestUntyped> requests, TimeSpan timeout, MultiChannelPriority priority)
 		{
-			var tcs = new TaskCompletionSource<IMultisetRequestUntyped>();
+			// The continuations must not run inline, as the source can be signalled from inside a channel
+			var tcs = new TaskCompletionSource<IMultisetRequestUntyped>(TaskCreationOptions.RunContinuationsAsynchronously);
 
 			// We only accept the first offer
-			var offer = new SingleOffer<IMultisetRequestUntyped>(tcs, timeout == Timeout.Infinite ? Timeout.InfiniteDateTime : DateTime.Now + timeout);
+			var offer = new SingleOffer<IMultisetRequestUntyped>(tcs, Timeout.GetUtcExpiration(timeout));
 			offer.SetCommitCallback(callback);
 
 			switch (priority)
@@ -394,17 +395,17 @@ namespace CoCoL
 					break;
 			}
 
-			// Keep a map of awaitable items
-			var tasks = new Dictionary<Task, IMultisetRequestUntyped>();
+			// Keep a list of awaitable items
+			var tasks = new List<KeyValuePair<Task, IMultisetRequestUntyped>>();
 
 			// Then we register the intent to read from a channel in order
 			foreach (var c in requests)
 			{
 				// Timeout is handled by offer instance
 				if (c.IsRead)
-					tasks[c.Channel.ReadAsync(offer)] = c;
+					tasks.Add(new KeyValuePair<Task, IMultisetRequestUntyped>(c.Channel.ReadAsync(offer), c));
 				else
-					tasks[c.Channel.WriteAsync(c.Value, offer)] = c;
+					tasks.Add(new KeyValuePair<Task, IMultisetRequestUntyped>(c.Channel.WriteAsync(c.Value, offer), c));
 
 				// Fast exit to avoid littering the channels if we are done
 				if (offer.IsTaken)
@@ -419,50 +420,37 @@ namespace CoCoL
 				return tcs.Task;
 			}
 
-			tasks.Keys.WhenAnyNonCancelled().ContinueWith(item => Task.Run(() =>
+			// Every request is monitored, as a failure on one channel can be superseded
+			// by another channel that is in the middle of completing the operation
+			var remaining = tasks.Count;
+			foreach (var entry in tasks)
+			{
+				var orig = entry.Value;
+				entry.Key.ContinueWith(n =>
 				{
-					if (item.IsCanceled)
+					if (n.IsCanceled)
 					{
-						tcs.TrySetCanceled();
-						return;
+						// The request was declined, if that goes for all of them, the operation is cancelled
+						if (System.Threading.Interlocked.Decrement(ref remaining) == 0)
+							tcs.TrySetCanceled();
 					}
-					else if (item.IsFaulted)
+					else if (n.IsFaulted)
 					{
-						tcs.TrySetException(item.Exception);
-						return;
-					}
+						// Unwrap aggregate exceptions
+						Exception ex = n.Exception;
+						if (n.Exception.Flatten().InnerExceptions.Count == 1)
+							ex = n.Exception.InnerException;
 
-					if (offer.AtomicIsFirst())
-					{
-						var n = item.Result;
-
-						// Figure out which item was found
-						if (n.IsCanceled)
-							tcs.SetCanceled();
-						else if (n.IsFaulted)
-						{
-							// Unwrap aggregate exceptions
-							if (n.Exception is AggregateException && (n.Exception as AggregateException).Flatten().InnerExceptions.Count == 1)
-								tcs.SetException(n.Exception.InnerException);
-							else
-								tcs.SetException(n.Exception);
-						}
-						else
-						{
-							var orig = tasks[n];
-							if (orig.IsRead)
-							{
-								orig.Value = ((Task<object>)n).Result;
-								tcs.SetResult(orig);
-							}
-							else
-							{
-								orig.Value = null;
-								tcs.SetResult(orig);
-							}
-						}
+						// The failure only counts if no channel has completed the operation
+						offer.TryFail(() => tcs.TrySetException(ex));
 					}
-				}));
+					else if (offer.AtomicIsFirst())
+					{
+						orig.Value = orig.IsRead ? ((Task<object>)n).Result : null;
+						tcs.TrySetResult(orig);
+					}
+				}, System.Threading.CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+			}
 
 			return tcs.Task;
 		}
