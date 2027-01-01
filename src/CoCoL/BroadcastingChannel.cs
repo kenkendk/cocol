@@ -132,16 +132,23 @@ namespace CoCoL
 					if (rd.Offer != null)
 						await rd.Offer.CommitAsync(this).ConfigureAwait(false);
 
+				// The results are signalled through the shared FIFO work queue, and not inline.
+				// Inline signalling puts the continuations on the current thread's local queue,
+				// where the readers and the next writer can keep each other busy and starve
+				// the writer that was just released, breaking the ordering between writers.
+				var value = wr.Value;
 				foreach (var rd in readers)
 				{
 					processed |= caller == rd.Source.Task;
-					SetResult(rd, wr.Value);
+					var source = rd.Source;
+					ThreadPool.QueueItem(() => source.TrySetResult(value));
 				}
 
 				if (wr.Source != null)
 				{
 					processed |= caller == wr.Source.Task;
-					SetResult(wr, true);
+					var source = wr.Source;
+					ThreadPool.QueueItem(() => source.TrySetResult(true));
 				}
 
 				// Release a waiting writer if there is now space in the buffer
