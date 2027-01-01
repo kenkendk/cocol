@@ -632,74 +632,76 @@ namespace CoCoL
 
 			using (await m_asynclock.LockAsync().ConfigureAwait(false))
 			{
+				// Do not wait for the completion while holding the lock,
+				// as the completion may be queued on a limited thread pool
+				// where all threads could be waiting for this lock
 				if (m_isRetired)
-				{
 					TrySetException(rd, new RetiredException(this.Name));
-					return await rd.Source.Task.ConfigureAwait(false);
-				}
-
-				m_readerQueue.Add(rd);
-				if (!await MatchReadersAndWriters(true, rd.Source.Task).ConfigureAwait(false))
+				else
 				{
-					rd.ProbeCompleted();
-					System.Diagnostics.Debug.Assert(m_readerQueue[m_readerQueue.Count - 1].Source == rd.Source);
+					m_readerQueue.Add(rd);
+					if (!await MatchReadersAndWriters(true, rd.Source.Task).ConfigureAwait(false))
+					{
+						rd.ProbeCompleted();
+						System.Diagnostics.Debug.Assert(m_readerQueue[m_readerQueue.Count - 1].Source == rd.Source);
 
-					// If this was a probe call, return a timeout now
-					if (rd.IsTimeout)
-					{
-						m_readerQueue.RemoveAt(m_readerQueue.Count - 1);
-						TrySetException(rd, new TimeoutException());
-					}
-					else if (rd.IsCancelled)
-					{
-						m_readerQueue.RemoveAt(m_readerQueue.Count - 1);
-						TrySetException(rd, new TaskCanceledException());
-					}
-					else
-					{
-						// Make room if we have too many
-						if (m_maxPendingReaders > 0 && (m_readerQueue.Count - 1) >= m_maxPendingReaders)
+						// If this was a probe call, return a timeout now
+						if (rd.IsTimeout)
 						{
-							switch (m_pendingReadersOverflowStrategy)
-							{
-								case QueueOverflowStrategy.FIFO:
-									{
-										var exp = m_readerQueue[0];
-										m_readerQueue.RemoveAt(0);
-										TrySetException(exp, new ChannelOverflowException(this.Name));
-									}
-									break;
-
-								case QueueOverflowStrategy.LIFO:
-									{
-										var exp = m_readerQueue[m_readerQueue.Count - 2];
-										m_readerQueue.RemoveAt(m_readerQueue.Count - 2);
-										TrySetException(exp, new ChannelOverflowException(this.Name));
-									}
-
-									break;
-
-								//case QueueOverflowStrategy.Reject:
-								default:
-									{
-										var exp = m_readerQueue[m_readerQueue.Count - 1];
-										m_readerQueue.RemoveAt(m_readerQueue.Count - 1);
-										TrySetException(exp, new ChannelOverflowException(this.Name));
-									}
-
-									break;
-							}
+							m_readerQueue.RemoveAt(m_readerQueue.Count - 1);
+							TrySetException(rd, new TimeoutException());
 						}
-
-						// If we have expanded the queue with a new batch, see if we can purge old entries
-						m_readerQueueCleanup = await PerformQueueCleanupAsync(m_readerQueue, true, m_readerQueueCleanup).ConfigureAwait(false);
-
-						// Only set up the timeout and cancellation if the request is still pending
-						if (rd.Source.Task.Status == TaskStatus.WaitingForActivation)
+						else if (rd.IsCancelled)
 						{
-							ScheduleExpiration(rd.Expires);
-							if (rd.Offer is ICancelAbleOffer cancelAbleOffer)
-								RegisterCancellation(cancelAbleOffer.CancelToken, rd.Source.Task);
+							m_readerQueue.RemoveAt(m_readerQueue.Count - 1);
+							TrySetException(rd, new TaskCanceledException());
+						}
+						else
+						{
+							// Make room if we have too many
+							if (m_maxPendingReaders > 0 && (m_readerQueue.Count - 1) >= m_maxPendingReaders)
+							{
+								switch (m_pendingReadersOverflowStrategy)
+								{
+									case QueueOverflowStrategy.FIFO:
+										{
+											var exp = m_readerQueue[0];
+											m_readerQueue.RemoveAt(0);
+											TrySetException(exp, new ChannelOverflowException(this.Name));
+										}
+										break;
+
+									case QueueOverflowStrategy.LIFO:
+										{
+											var exp = m_readerQueue[m_readerQueue.Count - 2];
+											m_readerQueue.RemoveAt(m_readerQueue.Count - 2);
+											TrySetException(exp, new ChannelOverflowException(this.Name));
+										}
+
+										break;
+
+									//case QueueOverflowStrategy.Reject:
+									default:
+										{
+											var exp = m_readerQueue[m_readerQueue.Count - 1];
+											m_readerQueue.RemoveAt(m_readerQueue.Count - 1);
+											TrySetException(exp, new ChannelOverflowException(this.Name));
+										}
+
+										break;
+								}
+							}
+
+							// If we have expanded the queue with a new batch, see if we can purge old entries
+							m_readerQueueCleanup = await PerformQueueCleanupAsync(m_readerQueue, true, m_readerQueueCleanup).ConfigureAwait(false);
+
+							// Only set up the timeout and cancellation if the request is still pending
+							if (rd.Source.Task.Status == TaskStatus.WaitingForActivation)
+							{
+								ScheduleExpiration(rd.Expires);
+								if (rd.Offer is ICancelAbleOffer cancelAbleOffer)
+									RegisterCancellation(cancelAbleOffer.CancelToken, rd.Source.Task);
+							}
 						}
 					}
 				}
@@ -730,115 +732,116 @@ namespace CoCoL
 
 			using (await m_asynclock.LockAsync().ConfigureAwait(false))
 			{
+				// Do not wait for the completion while holding the lock,
+				// as the completion may be queued on a limited thread pool
+				// where all threads could be waiting for this lock
 				if (m_isRetired)
-				{
 					TrySetException(wr, new RetiredException(this.Name));
-					await wr.Source.Task.ConfigureAwait(false);
-					return;
-				}
-
-				m_writerQueue.Add(wr);
-				if (!await MatchReadersAndWriters(false, wr.Source.Task).ConfigureAwait(false))
+				else
 				{
-					System.Diagnostics.Debug.Assert(m_writerQueue[m_writerQueue.Count - 1].Source == wr.Source);
-
-					// If we have a buffer slot to use
-					if (m_writerQueue.Count <= m_bufferSize && m_retireCount < 0)
+					m_writerQueue.Add(wr);
+					if (!await MatchReadersAndWriters(false, wr.Source.Task).ConfigureAwait(false))
 					{
-						Exception offerError = null;
-						var accepted = false;
-						try
-						{
-							accepted = offer == null || await offer.OfferAsync(this).ConfigureAwait(false);
-						}
-						catch (Exception ex)
-						{
-							offerError = ex;
-						}
+						System.Diagnostics.Debug.Assert(m_writerQueue[m_writerQueue.Count - 1].Source == wr.Source);
 
-						if (accepted)
+						// If we have a buffer slot to use
+						if (m_writerQueue.Count <= m_bufferSize && m_retireCount < 0)
 						{
-							// The value is now buffered, and the entry stays in the queue without a waiting writer
-							m_writerQueue[m_writerQueue.Count - 1] = new WriterEntry(value);
-
-							if (offer != null)
-								await offer.CommitAsync(this).ConfigureAwait(false);
-
-							TrySetResult(wr, true);
-						}
-						else
-						{
-							// The request is not going to be completed,
-							// so it must not occupy a slot in the buffer
-							m_writerQueue.RemoveAt(m_writerQueue.Count - 1);
-							if (offerError != null)
-								TrySetException(wr, offerError);
-							else
-								TrySetCancelled(wr);
-						}
-
-						// For good measure, we also make sure the probe phase is completed
-						wr.ProbeCompleted();
-					}
-					else
-					{
-						wr.ProbeCompleted();
-
-						// If this was a probe call, return a timeout now
-						if (wr.IsTimeout)
-						{
-							m_writerQueue.RemoveAt(m_writerQueue.Count - 1);
-							TrySetException(wr, new TimeoutException());
-						}
-						else if (wr.IsCancelled)
-						{
-							m_writerQueue.RemoveAt(m_writerQueue.Count - 1);
-							TrySetException(wr, new TaskCanceledException());
-						}
-						else
-						{
-							// Make room if we have too many
-							if (m_maxPendingWriters > 0 && (m_writerQueue.Count - m_bufferSize - 1) >= m_maxPendingWriters)
+							Exception offerError = null;
+							var accepted = false;
+							try
 							{
-								switch (m_pendingWritersOverflowStrategy)
-								{
-									case QueueOverflowStrategy.FIFO:
-										{
-											var exp = m_writerQueue[m_bufferSize];
-											m_writerQueue.RemoveAt(m_bufferSize);
-											TrySetException(exp, new ChannelOverflowException(this.Name));
-										}
-
-										break;
-									case QueueOverflowStrategy.LIFO:
-										{
-											var exp = m_writerQueue[m_writerQueue.Count - 2];
-											m_writerQueue.RemoveAt(m_writerQueue.Count - 2);
-											TrySetException(exp, new ChannelOverflowException(this.Name));
-										}
-
-										break;
-									//case QueueOverflowStrategy.Reject:
-									default:
-										{
-											var exp = m_writerQueue[m_writerQueue.Count - 1];
-											m_writerQueue.RemoveAt(m_writerQueue.Count - 1);
-											TrySetException(exp, new ChannelOverflowException(this.Name));
-										}
-
-										break;
-								}
+								accepted = offer == null || await offer.OfferAsync(this).ConfigureAwait(false);
+							}
+							catch (Exception ex)
+							{
+								offerError = ex;
 							}
 
-							// If we have expanded the queue with a new batch, see if we can purge old entries
-							m_writerQueueCleanup = await PerformQueueCleanupAsync(m_writerQueue, true, m_writerQueueCleanup).ConfigureAwait(false);
-
-							// Only set up the timeout and cancellation if the request is still pending
-							if (wr.Source.Task.Status == TaskStatus.WaitingForActivation)
+							if (accepted)
 							{
-								ScheduleExpiration(wr.Expires);
-								if (wr.Offer is ICancelAbleOffer cancelAbleOffer)
-									RegisterCancellation(cancelAbleOffer.CancelToken, wr.Source.Task);
+								// The value is now buffered, and the entry stays in the queue without a waiting writer
+								m_writerQueue[m_writerQueue.Count - 1] = new WriterEntry(value);
+
+								if (offer != null)
+									await offer.CommitAsync(this).ConfigureAwait(false);
+
+								TrySetResult(wr, true);
+							}
+							else
+							{
+								// The request is not going to be completed,
+								// so it must not occupy a slot in the buffer
+								m_writerQueue.RemoveAt(m_writerQueue.Count - 1);
+								if (offerError != null)
+									TrySetException(wr, offerError);
+								else
+									TrySetCancelled(wr);
+							}
+
+							// For good measure, we also make sure the probe phase is completed
+							wr.ProbeCompleted();
+						}
+						else
+						{
+							wr.ProbeCompleted();
+
+							// If this was a probe call, return a timeout now
+							if (wr.IsTimeout)
+							{
+								m_writerQueue.RemoveAt(m_writerQueue.Count - 1);
+								TrySetException(wr, new TimeoutException());
+							}
+							else if (wr.IsCancelled)
+							{
+								m_writerQueue.RemoveAt(m_writerQueue.Count - 1);
+								TrySetException(wr, new TaskCanceledException());
+							}
+							else
+							{
+								// Make room if we have too many
+								if (m_maxPendingWriters > 0 && (m_writerQueue.Count - m_bufferSize - 1) >= m_maxPendingWriters)
+								{
+									switch (m_pendingWritersOverflowStrategy)
+									{
+										case QueueOverflowStrategy.FIFO:
+											{
+												var exp = m_writerQueue[m_bufferSize];
+												m_writerQueue.RemoveAt(m_bufferSize);
+												TrySetException(exp, new ChannelOverflowException(this.Name));
+											}
+
+											break;
+										case QueueOverflowStrategy.LIFO:
+											{
+												var exp = m_writerQueue[m_writerQueue.Count - 2];
+												m_writerQueue.RemoveAt(m_writerQueue.Count - 2);
+												TrySetException(exp, new ChannelOverflowException(this.Name));
+											}
+
+											break;
+										//case QueueOverflowStrategy.Reject:
+										default:
+											{
+												var exp = m_writerQueue[m_writerQueue.Count - 1];
+												m_writerQueue.RemoveAt(m_writerQueue.Count - 1);
+												TrySetException(exp, new ChannelOverflowException(this.Name));
+											}
+
+											break;
+									}
+								}
+
+								// If we have expanded the queue with a new batch, see if we can purge old entries
+								m_writerQueueCleanup = await PerformQueueCleanupAsync(m_writerQueue, true, m_writerQueueCleanup).ConfigureAwait(false);
+
+								// Only set up the timeout and cancellation if the request is still pending
+								if (wr.Source.Task.Status == TaskStatus.WaitingForActivation)
+								{
+									ScheduleExpiration(wr.Expires);
+									if (wr.Offer is ICancelAbleOffer cancelAbleOffer)
+										RegisterCancellation(cancelAbleOffer.CancelToken, wr.Source.Task);
+								}
 							}
 						}
 					}

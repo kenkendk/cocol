@@ -101,8 +101,13 @@ namespace UnitTest
 				});
 
 				var timeout = Task.Delay((writes * 500) + 5000);
-				if (Task.WhenAny(Task.WhenAll(readertasks, writetask), timeout, earlyRetire.Task).WaitForTaskOrThrow() == timeout)
+				var completed = Task.WhenAny(Task.WhenAll(readertasks, writetask), timeout, earlyRetire.Task);
+				completed.WaitForTaskOrThrow();
+				if (completed.Result == timeout)
 					throw new TimeoutException("I've waited for so long ....");
+
+				// Report any error from the processes
+				completed.Result.WaitForTaskOrThrow();
 
 				Console.WriteLine("Threads at shutdown: {0}", concurrent);
 
